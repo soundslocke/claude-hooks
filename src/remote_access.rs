@@ -62,7 +62,9 @@ const LAUNCHERS: &[&str] = &[
     "fish", "nu", "python", "php", "perl", "ruby", "node", "deno", "bun", "tsx", "ts-node",
 ];
 /// Shell keywords that can stand before a segment's program.
-const KEYWORDS: &[&str] = &["if", "then", "elif", "else", "while", "until", "do", "!", "{"];
+const KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "while", "until", "do", "!", "{",
+];
 /// Launcher options that take the next word as their value, as in
 /// `sudo -u deploy` or `xargs -n 1`.
 const VALUE_OPTIONS: &[&str] = &["-u", "-g", "-n", "-k", "-C", "-I", "-P", "-m"];

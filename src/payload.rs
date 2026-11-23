@@ -5,6 +5,7 @@ use serde_json::Value;
 #[derive(Default)]
 pub struct Payload {
     pub hook_event_name: String,
+    pub session_id: String,
     pub tool_name: String,
     pub command: String,
     pub file_path: String,
@@ -52,6 +53,7 @@ impl Payload {
 
         Some(Payload {
             hook_event_name: field("hook_event_name"),
+            session_id: field("session_id"),
             tool_name: field("tool_name"),
             command: text("command"),
             file_path: text("file_path"),

@@ -1,14 +1,19 @@
 //! Claude Code hooks. Reads the payload on stdin. On PreToolUse it runs the
 //! guards that apply to the tool and prints a deny decision when one objects,
 //! or else an ask decision when a confirm guard wants the user's consent.
-//! On Stop it reports shells the session has left running.
+//! On Stop it reports shells the session has left running and a session
+//! directory holding gigabytes of RAM-backed /tmp.
 
 mod branch_upstream;
+mod bulk_output;
 mod commit_msg;
 mod emdash;
+mod meminfo;
+mod memory_headroom;
 mod payload;
 mod query_budget;
 mod remote_access;
+mod scratch_usage;
 mod stale_shells;
 mod stale_vendor;
 mod waiter_loop;
@@ -25,6 +30,8 @@ const BASH_GUARDS: &[(&str, Guard)] = &[
     ("waiter-loop", waiter_loop::check),
     ("query-budget", query_budget::check),
     ("stale-vendor", stale_vendor::check),
+    ("bulk-output", bulk_output::check),
+    ("memory-headroom", memory_headroom::check),
 ];
 /// Guards that ask the user to confirm instead of denying outright.
 const BASH_CONFIRM_GUARDS: &[(&str, Guard)] = &[("remote-access", remote_access::check)];
@@ -41,8 +48,15 @@ fn main() {
     };
 
     if payload.hook_event_name == "Stop" {
-        if let Some(report) = stale_shells::report() {
-            println!("{report}");
+        let reports: Vec<String> = [
+            stale_shells::report(),
+            scratch_usage::report(&payload.session_id),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !reports.is_empty() {
+            println!("{}", reports.join("\n\n"));
         }
         return;
     }

@@ -9,7 +9,9 @@ On PreToolUse the binary reads the payload on stdin, picks the guards for
 objects. Failing that, a confirm guard can print `permissionDecision: ask`,
 which holds the call on a yes/no prompt until the user answers. Silence means
 allow. On Stop it prints an advisory list of shells the
-session has left running for over 30 minutes, read from `/proc` (Linux only).
+session has left running for over 30 minutes, read from `/proc` (Linux only),
+and flags a session directory holding over 2 GiB of RAM-backed `/tmp`. That
+walk runs only when `/proc/meminfo`'s Shmem is itself over 2 GiB.
 
 | Guard | Tools | Denies |
 |---|---|---|
@@ -18,6 +20,8 @@ session has left running for over 30 minutes, read from `/proc` (Linux only).
 | `waiter-loop` | Bash, Monitor | `while`/`until` loops that sleep (`timeout` or not), spin, or probe for a process (`pgrep`, `kill -0`), `for` loops that poll past five minutes, and follows of files under `/tmp` |
 | `query-budget` | Bash, Monitor, Boost `database-query` | `artisan tinker` without `--execute`; tinker and `mysql`/`mariadb` runs not bounded to two minutes by both `timeout` and a server-side `max_statement_time` or `MAX_EXECUTION_TIME` hint; `database-query` SELECTs without a `MAX_EXECUTION_TIME` hint of at most 120000 |
 | `stale-vendor` | Bash, Monitor | `artisan test`, `artisan migrate*`, `artisan dusk`, `pest`, `phpunit` and `paratest` while `vendor/composer/installed.json` differs from `composer.lock`, naming the drifted packages |
+| `bulk-output` | Bash, Monitor | cargo builds whose target directory (`--target-dir`, `CARGO_TARGET_DIR`, or the default `target/` of a workspace) lands in RAM-backed `/tmp`, `/dev/shm`, `/run/user` or `/keybase` |
+| `memory-headroom` | Bash, Monitor | any command while memory is 80% or more used, except programs that inspect memory or free it (`free`, `ps`, `kill`, `rm`, `systemctl` and their filters); the denial names the largest processes |
 | `emdash` | Write, Edit, MultiEdit | an em dash entering any file |
 
 | Confirm guard | Tools | Asks before |
