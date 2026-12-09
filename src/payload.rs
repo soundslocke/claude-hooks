@@ -13,6 +13,8 @@ pub struct Payload {
     /// MultiEdit new_string.
     pub new_text: String,
     pub cwd: String,
+    /// The session's JSONL transcript.
+    pub transcript_path: String,
     /// SQL handed to the Boost `database-query` MCP tool.
     pub query: String,
 }
@@ -59,6 +61,7 @@ impl Payload {
             file_path: text("file_path"),
             new_text: pieces.join("\n"),
             cwd: field("cwd"),
+            transcript_path: field("transcript_path"),
             query: text("query"),
         })
     }

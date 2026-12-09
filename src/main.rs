@@ -10,6 +10,7 @@ mod commit_msg;
 mod emdash;
 mod meminfo;
 mod memory_headroom;
+mod memory_write;
 mod payload;
 mod query_budget;
 mod remote_access;
@@ -32,10 +33,14 @@ const BASH_GUARDS: &[(&str, Guard)] = &[
     ("stale-vendor", stale_vendor::check),
     ("bulk-output", bulk_output::check),
     ("memory-headroom", memory_headroom::check),
+    ("memory-write", memory_write::check_bash),
 ];
 /// Guards that ask the user to confirm instead of denying outright.
 const BASH_CONFIRM_GUARDS: &[(&str, Guard)] = &[("remote-access", remote_access::check)];
-const EDIT_GUARDS: &[(&str, Guard)] = &[("emdash", emdash::check)];
+const EDIT_GUARDS: &[(&str, Guard)] = &[
+    ("emdash", emdash::check),
+    ("memory-write", memory_write::check),
+];
 const MCP_QUERY_GUARDS: &[(&str, Guard)] = &[("query-budget", query_budget::check_mcp_query)];
 
 fn main() {
