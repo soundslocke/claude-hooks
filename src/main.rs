@@ -15,6 +15,7 @@ mod payload;
 mod query_budget;
 mod remote_access;
 mod scratch_usage;
+mod shell;
 mod stale_shells;
 mod stale_vendor;
 mod waiter_loop;

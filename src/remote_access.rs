@@ -10,12 +10,19 @@
 //! Matching is deliberately broad. A program name counts wherever it stands as
 //! a whole word once quotes and backslashes are removed, so `sudo ssh`,
 //! `/usr/bin/ssh`, `bash -c "ssh ..."`, `X=ssh` and `s''sh` all ask, and so
-//! does prose that merely mentions one. A script the command runs, as its
+//! does prose that merely mentions one. Two kinds of text are data and are
+//! skipped: the arguments of a program that only reads, such as the pattern in
+//! `rg -e '(zip|ftp)'`, and a heredoc that `cat` or `tee` writes out. Both
+//! count again when the line could run what they hold: when their output
+//! reaches anything but a reader or text filter, or the line also runs a
+//! script, an interpreter, or a program named by a variable. A line the lexer
+//! cannot follow is read whole, as before. A script the command runs, as its
 //! program or through a launcher such as `bash`, `nu` or `sudo`, is read and
 //! checked the same way, which catches a `fetch.nu` that runs `scp`. A file the
 //! command only reads, as `grep` or `wc` would, is data and is not checked. A
 //! false positive costs one prompt; a miss costs a connection nobody approved.
 
+use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -23,6 +30,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::payload::Payload;
+use crate::shell::{lex, Command, Word};
 
 const PROGRAMS: &[&str] = &[
     "ssh",
@@ -65,10 +73,46 @@ const LAUNCHERS: &[&str] = &[
 const KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "while", "until", "do", "!", "{",
 ];
+/// Programs that only read and print, so their arguments are data, each with
+/// the options that would make it run a command. A long option also matches
+/// its abbreviations, which getopt_long and git accept.
+const READERS: &[(&str, &[&str])] = &[
+    ("rg", &["--pre", "--hostname-bin"]),
+    ("grep", &[]),
+    ("egrep", &[]),
+    ("fgrep", &[]),
+    ("ag", &["--pager"]),
+    ("ack", &["--pager", "--output"]),
+    ("cat", &[]),
+    ("head", &[]),
+    ("tail", &[]),
+    ("wc", &[]),
+    ("ls", &[]),
+    ("jq", &[]),
+];
+/// git subcommands that only read, as `READERS` lists them.
+const GIT_READERS: &[(&str, &[&str])] = &[
+    ("grep", &["-O", "--open-files-in-pager"]),
+    ("log", &[]),
+    ("show", &[]),
+    ("diff", &[]),
+    ("blame", &[]),
+];
+/// Programs whose arguments are only printed or compared.
+const INERT: &[&str] = &["echo", "printf", "test", "[", "[["];
+/// Programs that take text, on stdin or as arguments, without running it.
+const PASSIVE: &[&str] = &[
+    "sort", "uniq", "cut", "tr", "column", "nl", "tac", "rev", "paste", "fold", "fmt", "expand",
+    "tee", "echo", "printf",
+];
 /// Launcher options that take the next word as their value, as in
 /// `sudo -u deploy` or `xargs -n 1`.
 const VALUE_OPTIONS: &[&str] = &["-u", "-g", "-n", "-k", "-C", "-I", "-P", "-m"];
 const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
+/// Matches listed in full; any more are only named.
+const MAX_HITS: usize = 6;
+/// The most of a matched line a prompt quotes.
+const EXCERPT_CHARS: usize = 120;
 
 /// A whole word as a program name is spelled; `-` and `.` stay inside it so
 /// `ssh-keygen` and `~/.ssh` are not mistaken for `ssh`.
@@ -77,6 +121,10 @@ static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_.+-]+").
 static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[;&|()`\n]+").unwrap());
 /// A count or duration such as `timeout 5s` takes.
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9.]+[smhd]?$").unwrap());
+static ASSIGNMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?\+?=").unwrap());
+static IDENTIFIER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
 pub(crate) static CD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)(?:^|[;&|(])\s*cd\s+([^\s;&|)]+)").unwrap());
 
@@ -87,20 +135,390 @@ even to read a file or list a directory. Approve only if you asked for this
 exact connection. Otherwise decline, and Claude should write the command out
 for you to run with the `!` prefix.";
 
+/// A remote program or socket device found, where, and the whole line it is
+/// on, so the prompt shows why it asks.
+struct Hit {
+    name: String,
+    place: String,
+    line: String,
+}
+
+/// Text that could run as code, and where it came from.
+enum Live<'a> {
+    Word(&'a Word),
+    /// A heredoc's body and the program that reads it.
+    Heredoc(&'a str, Option<&'a str>),
+}
+
 pub fn check(payload: &Payload) -> Option<String> {
-    let mut found = remote_programs(&payload.command);
+    let mut hits = command_hits(&payload.command);
     for script in scripts(&payload.command, &payload.cwd) {
         let Ok(bytes) = std::fs::read(&script) else {
             continue;
         };
-        for program in remote_programs(&String::from_utf8_lossy(&bytes)) {
-            found.push(format!("{program} (in {})", script.display()));
+        let text = String::from_utf8_lossy(&bytes);
+        for (name, n) in matches(&text) {
+            let place = format!("{} line {}", script.display(), n + 1);
+            add(&mut hits, name, place, text.lines().nth(n));
         }
     }
-    if found.is_empty() {
+    if hits.is_empty() {
         return None;
     }
-    Some(format!("{ASK}\n\nMatched: {}", found.join(", ")))
+    Some(format!("{ASK}\n\nMatched:\n{}", report(&hits)))
+}
+
+/// Each remote program or socket device the command could run, skipping
+/// text that is only data. A command the lexer cannot follow is read whole.
+fn command_hits(command: &str) -> Vec<Hit> {
+    let source = |n: usize| command.lines().nth(n);
+    let mut hits = Vec::new();
+    let Ok(commands) = lex(command) else {
+        for (name, n) in matches(command) {
+            add(&mut hits, name, "the command".to_string(), source(n));
+        }
+        return hits;
+    };
+    for live in Flow::new(&commands).live() {
+        match live {
+            Live::Word(word) => {
+                for (name, n) in matches(&word.text) {
+                    let line = source(word.line + n);
+                    add(&mut hits, name, "the command".to_string(), line);
+                }
+            }
+            Live::Heredoc(body, reader) => {
+                let place = match reader {
+                    Some(writer @ ("cat" | "tee")) => {
+                        format!("the heredoc {writer} writes out, on a line that runs a script")
+                    }
+                    Some(reader) => format!("the heredoc {reader} reads"),
+                    None => "a heredoc".to_string(),
+                };
+                for (name, n) in matches(body) {
+                    add(&mut hits, name, place.clone(), body.lines().nth(n));
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Records a match unless the same program was already found there.
+fn add(hits: &mut Vec<Hit>, name: String, place: String, line: Option<&str>) {
+    if hits.iter().any(|h| h.name == name && h.place == place) {
+        return;
+    }
+    let line = line.unwrap_or_default().to_string();
+    hits.push(Hit { name, place, line });
+}
+
+/// One line per place and line matched, naming the programs found there.
+fn report(hits: &[Hit]) -> String {
+    let mut groups: Vec<(Vec<&str>, &Hit)> = Vec::new();
+    for hit in hits {
+        match groups
+            .iter_mut()
+            .find(|(_, h)| h.place == hit.place && h.line == hit.line)
+        {
+            Some((names, _)) => names.push(&hit.name),
+            None => groups.push((vec![&hit.name], hit)),
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut shown: Vec<&str> = Vec::new();
+    for (names, hit) in groups.iter().take(MAX_HITS) {
+        shown.extend(names);
+        let line = excerpt(&hit.line, names[0]);
+        let names = names.join(", ");
+        lines.push(match line.as_str() {
+            "" => format!("- {names}, in {}", hit.place),
+            line => format!("- {names}, in {}: {line}", hit.place),
+        });
+    }
+    let mut rest: Vec<&str> = Vec::new();
+    for (names, _) in groups.iter().skip(MAX_HITS) {
+        for name in names {
+            if !shown.contains(name) && !rest.contains(name) {
+                rest.push(name);
+            }
+        }
+    }
+    if !rest.is_empty() {
+        lines.push(format!("- and more: {}", rest.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// `line` trimmed, cut to a window around `name` when it is long.
+fn excerpt(line: &str, name: &str) -> String {
+    let line = line.trim();
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= EXCERPT_CHARS {
+        return line.to_string();
+    }
+    let byte = WORD
+        .find_iter(line)
+        .find(|m| m.as_str() == name)
+        .map(|m| m.start())
+        .or_else(|| line.find(name))
+        .unwrap_or(0);
+    let at = line[..byte].chars().count();
+    let start = at
+        .saturating_sub(EXCERPT_CHARS / 3)
+        .min(chars.len() - EXCERPT_CHARS);
+    let end = start + EXCERPT_CHARS;
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("...");
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Each remote program or socket device in `text`, once, with the line it
+/// is first on.
+fn matches(text: &str) -> Vec<(String, usize)> {
+    let mut found: Vec<(String, usize)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        for name in remote_programs(line) {
+            if !found.iter().any(|(f, _)| *f == name) {
+                found.push((name, n));
+            }
+        }
+    }
+    found
+}
+
+/// Follows where text goes on one command line: into a program that could
+/// run it, or only into readers, printers and variables that are data too.
+struct Flow<'a> {
+    commands: &'a [Command],
+    /// Nothing on the line runs a script, an interpreter or a variable.
+    quiet: bool,
+    /// Variables being checked, so a cycle between them reads as code.
+    visiting: RefCell<Vec<&'a str>>,
+}
+
+impl<'a> Flow<'a> {
+    fn new(commands: &'a [Command]) -> Self {
+        Flow {
+            commands,
+            quiet: !commands.iter().any(runs_code),
+            visiting: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The words and heredoc bodies that could run as code: all of them,
+    /// less a reader's arguments, a `for` loop's list, and a heredoc that
+    /// `cat` or `tee` writes out, when nothing on the line could run those.
+    fn live(&self) -> Vec<Live<'a>> {
+        let mut live = Vec::new();
+        for (i, command) in self.commands.iter().enumerate() {
+            let data = self.data_from(i);
+            for (j, word) in command.words.iter().enumerate() {
+                if data.is_none_or(|start| j < start || word.redirect) {
+                    live.push(Live::Word(word));
+                }
+            }
+            let reader = program(&command.words);
+            let writes = matches!(reader, Some("cat" | "tee")) && self.output_is_data(i);
+            for heredoc in &command.heredocs {
+                let body = &heredoc.body;
+                let literal = !heredoc.expands || !(body.contains("$(") || body.contains('`'));
+                if !writes || !literal {
+                    live.push(Live::Heredoc(body, reader));
+                }
+            }
+        }
+        live
+    }
+
+    /// Where a command's data arguments start: a reader's arguments whose
+    /// output stays data, or the list of a `for` loop whose variable does.
+    fn data_from(&self, i: usize) -> Option<usize> {
+        if !self.quiet {
+            return None;
+        }
+        let words = &self.commands[i].words;
+        if let Some((at, var)) = loop_var(words) {
+            return self.inert(var).then_some(at + 3);
+        }
+        reader_args(words).filter(|_| self.output_is_data(i))
+    }
+
+    /// Whether a command's output stays data: it reaches the terminal, a
+    /// file, or only programs and variables that take text without running
+    /// it.
+    fn output_is_data(&self, i: usize) -> bool {
+        let command = &self.commands[i];
+        let mut piped_on = self.commands[i + 1..]
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.pipeline == command.pipeline);
+        self.quiet
+            && piped_on.all(|(k, c)| c.words.is_empty() || self.passive(i + 1 + k))
+            && command
+                .host
+                .is_none_or(|host| self.passive(host) && self.output_is_data(host))
+    }
+
+    /// Whether a command takes text without running it, so a reader may
+    /// feed it.
+    fn passive(&self, i: usize) -> bool {
+        let words = &self.commands[i].words;
+        let Some(at) = program_index(words) else {
+            // Only assignments, as in `h=$(rg x | wc -l)`.
+            let mut names = words.iter().filter_map(|w| assigned(&w.text)).peekable();
+            return names.peek().is_some() && names.all(|name| self.inert(name));
+        };
+        let name = words[at].text.as_str();
+        let next = words.get(at + 1).map(|w| w.text.as_str());
+        let git = || git_subcommand(words).map(|(_, sub)| sub);
+        reader_args(words).is_some()
+            || PASSIVE.contains(&name)
+            || loop_var(words).is_some_and(|(_, var)| self.inert(var))
+            || (name == "git" && matches!(git(), Some("commit" | "tag")))
+            || (name == "gh" && matches!(next, Some("pr" | "issue")))
+    }
+
+    /// Whether a variable only ever holds data: every use of it is searched
+    /// for, printed, compared, or assigned to a variable that is data too.
+    fn inert(&self, var: &'a str) -> bool {
+        if self.visiting.borrow().contains(&var) {
+            return false;
+        }
+        self.visiting.borrow_mut().push(var);
+        // Any `$` followed by the name counts, so `$lib` is a use of `l`:
+        // the lexer drops backslashes, and too many uses only costs a prompt.
+        let used = Regex::new(&format!(r"\$\{{?[#!]?{var}")).unwrap();
+        let inert = self.commands.iter().enumerate().all(|(k, command)| {
+            command.heredocs.iter().all(|h| !used.is_match(&h.body))
+                && command.words.iter().enumerate().all(|(j, word)| {
+                    !(word.text == var || used.is_match(&word.text)) || self.holds_data(k, j, var)
+                })
+        });
+        self.visiting.borrow_mut().pop();
+        inert
+    }
+
+    /// Whether word `j` of command `k` is only data, so `var` used in it
+    /// stays data.
+    fn holds_data(&self, k: usize, j: usize, var: &str) -> bool {
+        let words = &self.commands[k].words;
+        if words[j].redirect {
+            return false;
+        }
+        let Some(at) = program_index(words) else {
+            return assigned(&words[j].text).is_some_and(|name| self.inert(name));
+        };
+        if let Some((_, looped)) = loop_var(words) {
+            return (j == at + 1 && looped == var) || (j >= at + 3 && self.inert(looped));
+        }
+        // An assignment before a program sets its environment, as
+        // `GIT_SSH_COMMAND=` does.
+        if j <= at {
+            return false;
+        }
+        if INERT.contains(&words[at].text.as_str()) {
+            return self.output_is_data(k);
+        }
+        self.data_from(k).is_some_and(|start| j >= start)
+    }
+}
+
+/// Whether a command could run a script, possibly one another command on
+/// the line writes, or a command its arguments or input name.
+fn runs_code(command: &Command) -> bool {
+    let words = &command.words;
+    let Some(at) = program_index(words) else {
+        return false;
+    };
+    let name = words[at].text.as_str();
+    if name.is_empty() || name.contains(['$', '/']) || name == "eval" || is_launcher(name) {
+        return true;
+    }
+    // As in `find . -exec bash {} ;`. A reader's arguments are only data.
+    reader_args(words).is_none()
+        && words[at + 1..]
+            .iter()
+            .any(|w| w.text != "." && is_launcher(&w.text))
+}
+
+/// A `for` loop's variable and where its `for` stands, as in
+/// `for l in a b c`.
+fn loop_var(words: &[Word]) -> Option<(usize, &str)> {
+    let at = program_index(words)?;
+    let var = words.get(at + 1)?.text.as_str();
+    let named = words[at].text == "for" && words.get(at + 2)?.text == "in";
+    (named && IDENTIFIER.is_match(var)).then_some((at, var))
+}
+
+/// The variable an assignment word sets.
+fn assigned(word: &str) -> Option<&str> {
+    ASSIGNMENT.captures(word).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+
+/// Where a reader's data arguments start, if the command is a reader and
+/// none of its options makes it run a command.
+fn reader_args(words: &[Word]) -> Option<usize> {
+    let name = program(words)?;
+    let (start, options) = if name == "git" {
+        let (at, sub) = git_subcommand(words)?;
+        (at + 1, GIT_READERS.iter().find(|(r, _)| *r == sub)?.1)
+    } else {
+        let at = program_index(words)?;
+        (at + 1, READERS.iter().find(|(r, _)| *r == name)?.1)
+    };
+    let runs = words[start..]
+        .iter()
+        .any(|w| !w.redirect && runs_command(&w.text, options));
+    (!runs).then_some(start)
+}
+
+/// Whether `word` is one of `options`, a long one perhaps abbreviated or
+/// given a value with `=`, a short one perhaps in a cluster such as `-nO`.
+fn runs_command(word: &str, options: &[&str]) -> bool {
+    options.iter().any(|option| match option.strip_prefix("--") {
+        Some(long) => word.strip_prefix("--").is_some_and(|given| {
+            let name = given.split('=').next().unwrap_or(given);
+            !name.is_empty() && long.starts_with(name)
+        }),
+        None => word.starts_with('-') && !word.starts_with("--") && word.contains(&option[1..]),
+    })
+}
+
+/// git's subcommand and its index, past the global options that change
+/// nothing about what it runs. Any other global option, such as `-c`,
+/// answers `None`.
+fn git_subcommand(words: &[Word]) -> Option<(usize, &str)> {
+    let mut i = program_index(words)? + 1;
+    while let Some(word) = words.get(i) {
+        match word.text.as_str() {
+            _ if word.redirect => i += 1,
+            "-C" => i += 2,
+            "--no-pager" | "-P" | "--no-optional-locks" => i += 1,
+            sub if sub.starts_with('-') => return None,
+            sub => return Some((i, sub)),
+        }
+    }
+    None
+}
+
+/// The program a command runs, as written.
+fn program(words: &[Word]) -> Option<&str> {
+    program_index(words).map(|i| words[i].text.as_str())
+}
+
+/// Where a command's program stands, past assignments, keywords and any
+/// redirect written before it.
+fn program_index(words: &[Word]) -> Option<usize> {
+    words.iter().position(|w| {
+        !w.redirect && !KEYWORDS.contains(&w.text.as_str()) && !ASSIGNMENT.is_match(&w.text)
+    })
 }
 
 /// Each remote program or socket device named in `text`, once, in order.
@@ -162,10 +580,15 @@ fn scripts(command: &str, cwd: &str) -> Vec<PathBuf> {
 
 /// The word a simple command runs as its program, past any assignments,
 /// keywords, launchers and their options, and whether a launcher ran it.
+/// `php -l` only checks syntax, so its file is not run.
 fn program_of(segment: &str) -> Option<(&str, bool)> {
     let mut launched = false;
+    let mut php = false;
     let mut words = segment.split_whitespace();
     while let Some(word) = words.next() {
+        if php && matches!(word, "-l" | "--syntax-check") {
+            return None;
+        }
         let passed = word.contains('=')
             || word.starts_with('-')
             || NUMBER.is_match(word)
@@ -174,6 +597,7 @@ fn program_of(segment: &str) -> Option<(&str, bool)> {
             words.next();
         } else if is_launcher(word) {
             launched = true;
+            php = unversioned(word) == "php";
         } else if !passed {
             return Some((word, launched));
         }
@@ -183,8 +607,14 @@ fn program_of(segment: &str) -> Option<(&str, bool)> {
 
 fn is_launcher(word: &str) -> bool {
     let name = word.rsplit('/').next().unwrap_or(word);
-    let unversioned = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    LAUNCHERS.contains(&name) || LAUNCHERS.contains(&unversioned)
+    LAUNCHERS.contains(&name) || LAUNCHERS.contains(&unversioned(word))
+}
+
+/// A program's name without its directory or version, so `/usr/bin/php8.3`
+/// reads as `php`.
+fn unversioned(word: &str) -> &str {
+    let name = word.rsplit('/').next().unwrap_or(word);
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
 }
 
 /// Removes the quoting and escapes a shell would, so `s''sh` reads as `ssh`.
@@ -250,7 +680,9 @@ mod tests {
     fn asks_for_plain_remote_commands() {
         let reason = bash("ssh -p 2222 deploy@example.com 'ls /srv/app'").unwrap();
         assert!(reason.starts_with("CONFIRM:"));
-        assert!(reason.ends_with("Matched: ssh"));
+        assert!(reason.ends_with(
+            "Matched:\n- ssh, in the command: ssh -p 2222 deploy@example.com 'ls /srv/app'"
+        ));
         assert!(bash("scp -P 2222 deploy@example.com:/srv/a.txt ./a.txt").is_some());
         assert!(bash("rsync -av ./dist/ deploy@example.com:/srv/app/").is_some());
         assert!(bash("rsync -a src/ backup/").is_some());
@@ -285,7 +717,7 @@ mod tests {
     #[test]
     fn asks_for_bash_network_redirects() {
         let reason = bash("exec 3<>/dev/tcp/example.com/22").unwrap();
-        assert!(reason.ends_with("Matched: /dev/tcp/"));
+        assert!(reason.ends_with("- /dev/tcp/, in the command: exec 3<>/dev/tcp/example.com/22"));
     }
 
     #[test]
@@ -302,7 +734,7 @@ mod tests {
         scratch.write("build.sh", "cargo build\n", 0o755);
 
         let reason = bash_in(dir, "nu fetch.nu").unwrap();
-        assert!(reason.contains("scp (in "));
+        assert!(reason.contains("fetch.nu line 1: scp -P 2222 deploy@example.com:/a.txt ."));
         assert!(bash_in(dir, "./tool --flag").is_some());
         assert!(bash(&format!("cd {dir} && nu ./fetch.nu")).is_some());
         assert!(bash(&format!("{dir}/tool")).is_some());
@@ -353,6 +785,132 @@ mod tests {
         assert!(bash("ssh-add -l").is_none());
         assert!(bash("ls -la ~/.ssh/").is_none());
         assert!(bash("grep -n Host sshd_config").is_none());
+    }
+
+    #[test]
+    fn ignores_what_readers_search_for() {
+        assert!(bash(r#"rg -e "(zip|ftp)" src"#).is_none());
+        assert!(bash(r"rg -n '^(ssh|dest|host)\b' Justfile").is_none());
+        assert!(bash(r#"rg -n -i "require\(['\"](zip|ftp|http)" src | head"#).is_none());
+        assert!(bash("ls conf.d/ | rg -iv '(ftp|zip)' | sort | cut -c1-80").is_none());
+        assert!(bash("git log -S rsync --oneline").is_none());
+        assert!(bash("git -C app grep -n 'ftp_connect'").is_none());
+        assert!(bash("if rg -q ftp f; then echo found; fi").is_none());
+    }
+
+    #[test]
+    fn ignores_heredocs_written_to_files() {
+        assert!(bash("cat > notes.md <<'EOF'\nssh h\nEOF").is_none());
+        assert!(bash("sed -i s/a/b/ s.md && cat >> s.md <<EOF\nansible\nEOF").is_none());
+        let commit = "git commit -m \"$(cat <<'EOF'\nAsk before rsync\nEOF\n)\"";
+        assert!(bash(commit).is_none());
+    }
+
+    #[test]
+    fn asks_when_a_reader_could_run_something() {
+        assert!(bash("rg ftp $(ssh h ls)").is_some());
+        assert!(bash("rg ftp <(ssh h ls)").is_some());
+        assert!(bash("grep -l x | xargs ssh").is_some());
+        assert!(bash("cat < /dev/tcp/example.com/80").is_some());
+        // Options that run a command.
+        assert!(bash("rg --pre ssh x").is_some());
+        assert!(bash("rg --pr=ssh x").is_some());
+        assert!(bash("git grep -nO ssh x").is_some());
+        assert!(bash("git grep --open-files=ssh x").is_some());
+        assert!(bash("git -c core.pager=ssh log").is_some());
+        // Output that reaches a program that could run it.
+        assert!(bash("rg -o 'ssh h' notes | bash").is_some());
+        assert!(bash("rg -o 'ssh h' notes | sed e").is_some());
+        assert!(bash("rg -o 'ssh h' notes > run.sh; bash run.sh").is_some());
+        assert!(bash("$(rg -o 'ssh h' notes)").is_some());
+        assert!(bash("eval \"$(rg -o 'ssh h' notes)\"").is_some());
+        assert!(bash("awk \"$(rg -o 'ssh h' notes)\"").is_some());
+        assert!(bash("rg -o 'ssh h' notes | xargs -0 echo").is_some());
+    }
+
+    #[test]
+    fn asks_when_a_heredoc_could_run() {
+        assert!(bash("bash <<EOF\nssh h\nEOF").is_some());
+        assert!(bash("python3 - <<'EOF'\nrun(['ssh', 'h'])\nEOF").is_some());
+        assert!(bash("cat <<'EOF' | sh\nssh h\nEOF").is_some());
+        assert!(bash("cat > f <<EOF\n$(ssh h ls)\nEOF").is_some());
+        assert!(bash("cat > f.sh <<'EOF'\nssh h\nEOF\nbash f.sh").is_some());
+        assert!(bash("cat > f.sh <<'EOF'\nssh h\nEOF\nchmod +x f.sh && ./f.sh").is_some());
+        assert!(bash("tee f <<'EOF' | sed e\nssh h\nEOF").is_some());
+    }
+
+    #[test]
+    fn ignores_loop_lists_that_only_feed_searches() {
+        let search = r#"for l in zip ftp; do h=$(rg -n "lib\(.*${l}" app | wc -l); echo "$l $h"; done"#;
+        assert!(bash(search).is_none());
+        let git = r#"for lib in ftp zip; do echo "== $lib"; git grep -n -e "import $lib" HEAD | wc -l; done"#;
+        assert!(bash(git).is_none());
+        assert!(bash(r#"for l in ssh zip; do [ "$l" = zip ] && echo "$l"; done"#).is_none());
+        assert!(bash("for f in $(rg -l ftp src); do wc -l \"$f\"; done").is_none());
+    }
+
+    #[test]
+    fn asks_when_a_loop_variable_could_run() {
+        assert!(bash("for l in ssh scp; do $l example.com; done").is_some());
+        assert!(bash("for l in ssh; do echo $l h | bash; done").is_some());
+        assert!(bash("for l in ssh; do echo $l h | sed e; done").is_some());
+        assert!(bash("for l in ssh; do GIT_SSH_COMMAND=$l git fetch; done").is_some());
+        assert!(bash("for l in ssh; do export l; make; done").is_some());
+        assert!(bash("for l in ssh; do x=$l; done; $x h").is_some());
+        assert!(bash("for l in ssh; do x=$l; find . -exec $x {} +; done").is_some());
+        assert!(bash("for l in ssh; do cat <<EOF\n$l\nEOF\ndone").is_some());
+        assert!(bash("for l in ssh; do f $l; done").is_some());
+        // A variable assigned a reader's output is only data while every
+        // use of it is.
+        assert!(bash("x=$(rg -o 'ssh h' notes); $x").is_some());
+        assert!(bash("x=$(rg -o 'ssh h' notes); awk \"$x\"").is_some());
+        assert!(bash("x=$(rg -o 'ssh h' notes); echo \"$x\"").is_none());
+    }
+
+    #[test]
+    fn reads_whole_lines_the_lexer_cannot_follow() {
+        assert!(bash("rg 'ftp").is_some());
+        assert!(bash("rg ftp; case $x in a) ls;; esac").is_some());
+    }
+
+    #[test]
+    fn quotes_the_line_that_matched() {
+        let reason = bash("ls\nssh example.com uptime").unwrap();
+        assert!(reason.ends_with("- ssh, in the command: ssh example.com uptime"));
+
+        let script = "cd app && python3 - <<'EOF'\nimport os\nnc = [l for l in ls]\nEOF";
+        let reason = bash(script).unwrap();
+        assert!(reason.ends_with("- nc, in the heredoc python3 reads: nc = [l for l in ls]"));
+
+        let long = format!("echo {} ssh h {}", "a".repeat(200), "b".repeat(200));
+        let reason = bash(&long).unwrap();
+        let line = reason.lines().last().unwrap();
+        assert!(line.starts_with("- ssh, in the command: ...aaa"), "{line}");
+        assert!(line.contains("ssh h bbb") && line.ends_with("bbb..."), "{line}");
+    }
+
+    #[test]
+    fn names_the_rest_past_a_handful() {
+        let lines = "ssh a\nscp b\nsftp c\nrsync d\ntelnet e\nnc f\nsocat g\nssh h\nmosh i";
+        let reason = bash(lines).unwrap();
+        assert!(reason.ends_with("\n- nc, in the command: nc f\n- and more: socat, mosh"));
+    }
+
+    #[test]
+    fn lists_a_line_once_for_all_it_matches() {
+        let reason = bash("cat > f.py <<'EOF'\nP = 'ssh scp'\nEOF\npython3 f.py").unwrap();
+        let written = "the heredoc cat writes out, on a line that runs a script";
+        assert!(reason.ends_with(&format!("Matched:\n- ssh, scp, in {written}: P = 'ssh scp'")));
+    }
+
+    #[test]
+    fn does_not_read_a_file_php_only_lints() {
+        let scratch = Scratch::new("lint");
+        let dir = scratch.0.to_str().unwrap();
+        scratch.write("ftp.php", "<?php ftp_connect($h); $x = 'ftp';\n", 0o644);
+        assert!(bash_in(dir, "php -l ftp.php").is_none());
+        assert!(bash_in(dir, "php8.3 --syntax-check ftp.php").is_none());
+        assert!(bash_in(dir, "php ftp.php").is_some());
     }
 
     #[test]
