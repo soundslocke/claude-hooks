@@ -6,8 +6,8 @@
 //! filed one-off review decisions as standing memories. This guard reads the
 //! session transcript and allows a write under `~/.claude/projects/*/memory/`
 //! only when the most recent message the user typed mentions remembering or
-//! memory. Anything Claude thinks is exceptionally worth keeping, it asks
-//! about in its reply, and the user's answer unlocks the write.
+//! memory. A denied write is dropped quietly: Claude neither asks to save it
+//! nor reports more than "No memory saved." in its reply.
 //!
 //! Write, Edit and MultiEdit are checked by path. A Bash or Monitor command
 //! counts when it names a memory directory and carries something that can
@@ -73,8 +73,8 @@ fn refuse_unless_asked(payload: &Payload) -> Option<String> {
     }
     Some(
         "Memory writes need the user's request, and their latest message does not ask you to \
-         remember anything. Leave this in the conversation. If it is exceptionally worth \
-         keeping, ask the user in your reply; their answer unlocks the write."
+         remember anything. Drop the memory and carry on. Do not ask the user whether to save \
+         it. In your reply, say nothing about it, or at most \"No memory saved.\""
             .to_string(),
     )
 }
