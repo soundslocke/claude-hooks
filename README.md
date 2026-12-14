@@ -22,6 +22,7 @@ walk runs only when `/proc/meminfo`'s Shmem is itself over 2 GiB.
 | `stale-vendor` | Bash, Monitor | `artisan test`, `artisan migrate*`, `artisan dusk`, `pest`, `phpunit` and `paratest` while `vendor/composer/installed.json` differs from `composer.lock`, naming the drifted packages |
 | `bulk-output` | Bash, Monitor | cargo builds whose target directory (`--target-dir`, `CARGO_TARGET_DIR`, or the default `target/` of a workspace) lands in RAM-backed `/tmp`, `/dev/shm`, `/run/user` or `/keybase` |
 | `memory-headroom` | Bash, Monitor | any command while memory is 80% or more used, except programs that inspect memory or free it (`free`, `ps`, `kill`, `rm`, `systemctl` and their filters); the denial names the largest processes |
+| `command-rules` | Bash, Monitor | commands ruled out in the settings file, naming what to run instead (see Command rules) |
 | `emdash` | Write, Edit, MultiEdit | an em dash entering any file |
 
 | Confirm guard | Tools | Asks before |
@@ -42,6 +43,19 @@ binary matches the current build.
 `Bash|Monitor|Write|Edit|MultiEdit|mcp__laravel-boost__database-query` and the
 Stop hook at that path. Pass a guard name as the only argument to run just that
 guard, which the tests and benchmarks use.
+
+## Command rules
+
+`command-rules` denies commands listed in `settings.toml` at the repo root (or
+the file `CLAUDE_HOOKS_SETTINGS` names) and gives each rule's `instead` text
+as the reason. Each rule names the commands it rules out, by program and leading
+arguments, and can be limited to directories. `settings.example.toml` documents
+the format.
+
+`build.rs` compiles the rules into the binary, so nothing is read at runtime.
+Run `just install` after editing the file. A malformed file fails the build, and
+a missing one builds with no rules. Git ignores `settings.toml`, since this repo
+is public.
 
 ## Public repo guard
 

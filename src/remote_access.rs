@@ -515,7 +515,7 @@ fn program(words: &[Word]) -> Option<&str> {
 
 /// Where a command's program stands, past assignments, keywords and any
 /// redirect written before it.
-fn program_index(words: &[Word]) -> Option<usize> {
+pub(crate) fn program_index(words: &[Word]) -> Option<usize> {
     words.iter().position(|w| {
         !w.redirect && !KEYWORDS.contains(&w.text.as_str()) && !ASSIGNMENT.is_match(&w.text)
     })

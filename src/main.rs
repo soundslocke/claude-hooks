@@ -6,6 +6,7 @@
 
 mod branch_upstream;
 mod bulk_output;
+mod command_rules;
 mod commit_msg;
 mod emdash;
 mod meminfo;
@@ -35,6 +36,7 @@ const BASH_GUARDS: &[(&str, Guard)] = &[
     ("bulk-output", bulk_output::check),
     ("memory-headroom", memory_headroom::check),
     ("memory-write", memory_write::check_bash),
+    ("command-rules", command_rules::check),
 ];
 /// Guards that ask the user to confirm instead of denying outright.
 const BASH_CONFIRM_GUARDS: &[(&str, Guard)] = &[("remote-access", remote_access::check)];
