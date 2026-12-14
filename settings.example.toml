@@ -2,15 +2,17 @@
 # public), or point CLAUDE_HOOKS_SETTINGS at a file, and run `just install`. The rules are compiled into the binary, so
 # nothing is read at runtime, and a malformed file fails the build.
 #
-# not:     commands to deny. The first word is the program, compared by
-#          basename past variable assignments and wrappers such as `env`;
-#          the rest are the words its arguments must start with.
+# not:     commands to deny, each as words that must stand in a row among
+#          the words a command could run, past any wrapper such as `timeout`
+#          or `sudo` and inside `bash -c` strings. The first word also matches
+#          a program path by basename, as `./node_modules/.bin/gulp` does. One
+#          word such as `gulp` covers `npx gulp`, `npm exec gulp` and the rest.
 # instead: the deny reason, saying what to run instead.
 # within:  optional directory globs (`~/`, `*`, `**`) checked against the cwd
 #          and any `cd` target. Without it the rule applies everywhere.
 
 [[rule]]
-not = ["npx gulp", "gulp"]
+not = ["gulp"]
 instead = "Run `npm run build <task>`, which wraps gulp with the steps it needs."
 within = ["~/code/my-project*"]
 

@@ -99,7 +99,7 @@ const GIT_READERS: &[(&str, &[&str])] = &[
     ("blame", &[]),
 ];
 /// Programs whose arguments are only printed or compared.
-const INERT: &[&str] = &["echo", "printf", "test", "[", "[["];
+pub(crate) const INERT: &[&str] = &["echo", "printf", "test", "[", "[["];
 /// Programs that take text, on stdin or as arguments, without running it.
 const PASSIVE: &[&str] = &[
     "sort", "uniq", "cut", "tr", "column", "nl", "tac", "rev", "paste", "fold", "fmt", "expand",
@@ -428,6 +428,14 @@ impl<'a> Flow<'a> {
         }
         self.data_from(k).is_some_and(|start| j >= start)
     }
+}
+
+/// For each command, where its data arguments start, if any: a reader's
+/// arguments, or a `for` loop's list, when nothing on the line could run
+/// them.
+pub(crate) fn data_starts(commands: &[Command]) -> Vec<Option<usize>> {
+    let flow = Flow::new(commands);
+    (0..commands.len()).map(|i| flow.data_from(i)).collect()
 }
 
 /// Whether a command could run a script, possibly one another command on

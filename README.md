@@ -52,6 +52,15 @@ as the reason. Each rule names the commands it rules out, by program and leading
 arguments, and can be limited to directories. `settings.example.toml` documents
 the format.
 
+A rule's words match wherever they stand in a row among the words a command
+could run, so any wrapper is seen through without a list of them: `timeout 900
+npx gulp` and `sudo nice npx gulp` both hold `npx gulp`. Text a shell runs is
+checked too: a `-c` string, `eval`, a heredoc a shell reads, and text piped into
+a shell. A quoted mention such as `rg 'npx gulp'` is one word and never matches.
+Commands are parsed with the tree-sitter bash grammar, shared with
+`remote-access`; a line it cannot parse is matched as plain text, so a parser gap
+costs a wrong denial, never a miss.
+
 `build.rs` compiles the rules into the binary, so nothing is read at runtime.
 Run `just install` after editing the file. A malformed file fails the build, and
 a missing one builds with no rules. Git ignores `settings.toml`, since this repo
