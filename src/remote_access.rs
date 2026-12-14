@@ -870,7 +870,7 @@ mod tests {
     #[test]
     fn reads_whole_lines_the_lexer_cannot_follow() {
         assert!(bash("rg 'ftp").is_some());
-        assert!(bash("rg ftp; case $x in a) ls;; esac").is_some());
+        assert!(bash("rg ftp; echo )").is_some());
     }
 
     #[test]
