@@ -1,7 +1,9 @@
-target := "~/.claude/hooks/claude-hooks"
+target_dir := "~/.claude/hooks"
+target := target_dir / "claude-hooks"
 
 # Test, build, and install the binary Claude Code's PreToolUse hook runs.
 install: hooks test build
+    mkdir -p {{target_dir}}
     install -m 755 target/release/claude-hooks {{target}}
 
 test:
