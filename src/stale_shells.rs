@@ -71,7 +71,7 @@ pub fn report() -> Option<String> {
         sections.push(format!(
             "File searches this session started over {SEARCH_THRESHOLD_MINUTES} minutes ago that are still running:\n\
              {}\nA search finishes in seconds, so these are stuck, likely reading a stdin that \
-             never closes. Kill each, then rerun it with an explicit path under `timeout`.",
+             never closes. Kill each, then rerun it with an explicit path.",
             list(&mut searches)
         ));
     }

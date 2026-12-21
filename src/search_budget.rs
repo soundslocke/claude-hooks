@@ -10,16 +10,17 @@
 //!   - `rg`, `ag`, `ack` or a plain `grep` given no path, first in its
 //!     pipeline and with no `<` redirect or heredoc: it reads stdin instead
 //!     of searching the directory.
-//!   - `rg`, `ag`, `ack`, `fd`, `find`, `git grep` or a recursive `grep` that
-//!     searches a directory, unless it runs under `timeout` of at most 110
-//!     seconds. A search of named regular files or of its own stdin passes,
-//!     and so does one `xargs` runs, since it is handed files.
+//!   - `rg`, `ag`, `ack`, `fd`, `find` or a recursive `grep` that walks the
+//!     filesystem root or the home directory or an ancestor of it, unless it
+//!     runs under `timeout` of at most 110 seconds. Those trees take minutes
+//!     to walk. A search of a project or any subdirectory passes unbounded,
+//!     since it finishes in seconds, and so does one `xargs` runs.
 //!
 //! A line the parser cannot follow passes: this guard prefers a miss to a
 //! wrong denial.
 
-use std::fs::metadata;
-use std::path::{Path, PathBuf};
+use std::env::var;
+use std::path::{Component, Path, PathBuf};
 
 use crate::payload::Payload;
 use crate::remote_access::{program_index, resolve, CD};
@@ -48,8 +49,8 @@ const WRAPPERS: &[(&str, &[&str])] = &[
 const TIMEOUT_VALUES: &[&str] = &["-k", "-s", "--kill-after", "--signal"];
 /// Runners that hand a search the files to read.
 const FILE_FEEDERS: &[&str] = &["xargs", "parallel"];
-/// `git` options before the subcommand that take the next word.
-const GIT_VALUES: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
+/// `find` options that come before its paths, with `-D` taking a value.
+const FIND_LEADING: &[&str] = &["-H", "-L", "-P"];
 
 /// How a searcher's arguments read.
 struct Grammar {
@@ -180,20 +181,49 @@ const GREP: Grammar = Grammar {
     trivial_options: &["-V", "--help", "--version"],
 };
 
-const RECURSIVE: &[&str] = &["-r", "-R", "--recursive", "--dereference-recursive"];
+const FD: Grammar = Grammar {
+    short_values: "cdEejoStxX",
+    long_values: &[
+        "--base-directory",
+        "--batch-size",
+        "--changed-before",
+        "--changed-within",
+        "--color",
+        "--exact-depth",
+        "--exclude",
+        "--exec",
+        "--exec-batch",
+        "--extension",
+        "--format",
+        "--ignore-file",
+        "--max-buffer-time",
+        "--max-depth",
+        "--max-results",
+        "--min-depth",
+        "--owner",
+        "--path-separator",
+        "--search-path",
+        "--size",
+        "--threads",
+        "--type",
+    ],
+    pattern_options: &[],
+    listing_options: &[],
+    trivial_options: &["-h", "-V", "--help", "--version"],
+};
 
-const EXAMPLE: &str = "    timeout 60 rg -n 'pattern' src";
+const RECURSIVE: &[&str] = &["-r", "-R", "--recursive", "--dereference-recursive"];
 
 /// One search a command runs.
 struct Search {
-    /// The program as a reason names it, such as `rg` or `git grep`.
+    /// The program as a reason names it, such as `rg` or `find`.
     program: &'static str,
     /// The `timeout` it runs under: None without one, Some(None) when its
     /// duration cannot be read.
     timeout: Option<Option<f64>>,
-    /// The paths it was given. None for a walker, which always searches a
-    /// directory.
-    paths: Option<Vec<String>>,
+    /// What it walks or reads, with `.` for the working directory when it
+    /// walks that unnamed.
+    paths: Vec<String>,
     /// Given no path, it reads stdin.
     reads_stdin: bool,
 }
@@ -208,32 +238,37 @@ pub fn check(payload: &Payload) -> Option<String> {
         return None;
     }
     let commands = lex(command).ok()?;
-    let bases = bases(payload);
+    let home = var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let base = base(payload, home.as_deref());
     for (i, current) in commands.iter().enumerate() {
         let Some(search) = search(current) else {
             continue;
         };
-        let fed = commands[..i].iter().any(|c| c.pipeline == current.pipeline)
-            || current.words.iter().any(|w| w.input)
-            || !current.heredocs.is_empty();
-        match &search.paths {
-            Some(paths) if paths.is_empty() && search.reads_stdin => {
-                if fed {
-                    continue;
-                }
+        if search.paths.is_empty() && search.reads_stdin {
+            let fed = commands[..i].iter().any(|c| c.pipeline == current.pipeline)
+                || current.words.iter().any(|w| w.input)
+                || !current.heredocs.is_empty();
+            if !fed {
                 return Some(stdin_reason(search.program));
             }
-            Some(paths) if !paths.is_empty() && paths.iter().all(|p| is_file(p, &bases)) => {
-                continue;
-            }
-            _ => {}
+            continue;
         }
+        let Some(root) = search
+            .paths
+            .iter()
+            .find(|p| is_broad(p, &base, home.as_deref()))
+        else {
+            continue;
+        };
         let bounded = search
             .timeout
             .flatten()
             .is_some_and(|s| s > 0.0 && s <= MAX_SECONDS);
         if !bounded {
-            return Some(unbounded_reason(search.program));
+            return Some(broad_reason(search.program, root));
         }
     }
     None
@@ -246,21 +281,20 @@ fn stdin_reason(program: &str) -> String {
 Given no path, rg, ag, ack and a plain grep search stdin whenever it is a pipe
 or a file, and a shell's stdin can be a pipe that never closes. The search then
 waits forever and prints nothing. Name what to search, `.` for the working
-directory, and bound it:
-{EXAMPLE}"
+directory:
+    rg -n 'pattern' ."
     )
 }
 
-fn unbounded_reason(program: &str) -> String {
+fn broad_reason(program: &str, root: &str) -> String {
     format!(
-        "DENIED: `{program}` over a directory without `timeout`.
+        "DENIED: `{program}` over `{root}` without `timeout`.
 
-The Bash tool moves a command still running at two minutes to the background
-instead of killing it, where a runaway search runs on unseen. Run a search of
-a directory under `timeout` of at most {MAX_SECONDS} seconds so it dies first:
-{EXAMPLE}
-If it could need longer, narrow it (a subdirectory, `-g` or `-t` filters,
-`--max-depth`) rather than raising the bound."
+A walk of the filesystem root or the home directory can take many minutes, and
+the Bash tool moves a command still running at two minutes to the background
+instead of killing it, where it runs on unseen. Search the subdirectory you
+mean, or bound the walk under `timeout` of at most {MAX_SECONDS} seconds:
+    timeout 60 find / -name 'pattern'"
     )
 }
 
@@ -297,10 +331,14 @@ fn search(command: &Command) -> Option<Search> {
         "ag" => ("ag", &AG, true),
         "ack" => ("ack", &ACK, true),
         "grep" | "egrep" | "fgrep" => ("grep", &GREP, true),
-        "fd" | "fdfind" => return Some(walker("fd", timeout)),
-        "find" => return Some(walker("find", timeout)),
-        "git" if git_subcommand(args) == Some("grep") => {
-            return Some(walker("git grep", timeout));
+        "fd" | "fdfind" => ("fd", &FD, false),
+        "find" => {
+            return Some(Search {
+                program: "find",
+                timeout,
+                paths: or_here(find_paths(args)),
+                reads_stdin: false,
+            });
         }
         _ => return None,
     };
@@ -330,7 +368,7 @@ fn search(command: &Command) -> Option<Search> {
             return Some(Search {
                 program: "grep -r",
                 timeout,
-                paths: if paths.is_empty() { None } else { Some(paths) },
+                paths: or_here(paths),
                 reads_stdin: false,
             });
         }
@@ -339,22 +377,43 @@ fn search(command: &Command) -> Option<Search> {
             return None;
         }
     }
+    // A listing, or fd, walks the working directory instead of reading stdin.
+    let reads_stdin = reads_stdin && !listing;
     Some(Search {
         program,
         timeout,
-        paths: Some(paths),
-        // A listing walks the working directory instead of reading stdin.
-        reads_stdin: reads_stdin && !listing,
+        paths: if reads_stdin { paths } else { or_here(paths) },
+        reads_stdin,
     })
 }
 
-fn walker(program: &'static str, timeout: Option<Option<f64>>) -> Search {
-    Search {
-        program,
-        timeout,
-        paths: None,
-        reads_stdin: false,
+/// `paths`, or the working directory when there are none.
+fn or_here(paths: Vec<String>) -> Vec<String> {
+    if paths.is_empty() {
+        vec![".".to_string()]
+    } else {
+        paths
     }
+}
+
+/// The paths `find` walks: its words after any leading options, up to the
+/// first test or operator.
+fn find_paths(args: &[&str]) -> Vec<String> {
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if FIND_LEADING.contains(word) || word.starts_with("-O") {
+            at += 1;
+        } else if *word == "-D" {
+            at += 2;
+        } else {
+            break;
+        }
+    }
+    args[at.min(args.len())..]
+        .iter()
+        .take_while(|w| !w.starts_with('-') && !matches!(**w, "(" | "!"))
+        .map(|w| w.to_string())
+        .collect()
 }
 
 /// The duration of a `timeout` whose options start at `at`, and where the
@@ -398,18 +457,6 @@ fn skip_options(words: &[&str], mut at: usize, values: &[&str]) -> usize {
         }
     }
     at
-}
-
-/// The subcommand `git` runs, past its global options.
-fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
-    let mut at = 0;
-    while let Some(word) = args.get(at) {
-        if !word.starts_with('-') {
-            return Some(word);
-        }
-        at += if GIT_VALUES.contains(word) { 2 } else { 1 };
-    }
-    None
 }
 
 struct Parsed {
@@ -466,27 +513,52 @@ fn parse(args: &[&str], grammar: &Grammar) -> Option<Parsed> {
     })
 }
 
-/// The directories a relative path could be under: the working directory
-/// and every `cd` target.
-fn bases(payload: &Payload) -> Vec<PathBuf> {
+/// The directory a relative path is under: the last `cd` target, or the
+/// working directory.
+fn base(payload: &Payload, home: Option<&Path>) -> PathBuf {
     let cwd = PathBuf::from(&payload.cwd);
-    let mut bases = vec![cwd.clone()];
-    for dir in CD.captures_iter(&payload.command) {
-        bases.push(resolve(&dir[1], &cwd));
+    match CD.captures_iter(&payload.command).last() {
+        Some(dir) => expand(&dir[1], &cwd, home),
+        None => cwd,
     }
-    bases
 }
 
-/// Whether `path` names something other than a directory to walk: a regular
-/// file, a device, stdin as `-`, or a process substitution, which reads as an
-/// empty word.
-fn is_file(path: &str, bases: &[PathBuf]) -> bool {
-    if path.is_empty() || path == "-" || path.starts_with("/dev/") {
-        return true;
+/// `path` resolved against `base`, with `~` and `$HOME` read as home.
+fn expand(path: &str, base: &Path, home: Option<&Path>) -> PathBuf {
+    let bare_home = matches!(path.trim_end_matches('/'), "~" | "$HOME" | "${HOME}");
+    match home {
+        Some(home) if bare_home => home.to_path_buf(),
+        _ => resolve(path, base),
     }
-    bases
-        .iter()
-        .any(|base| metadata(resolve(path, base)).is_ok_and(|m| m.is_file()))
+}
+
+/// Whether `path` is the filesystem root, or the home directory or one of
+/// its ancestors: a tree that takes minutes to walk.
+fn is_broad(path: &str, base: &Path, home: Option<&Path>) -> bool {
+    // Stdin, a device, or a process substitution, which reads as an empty word.
+    if path.is_empty() || path == "-" || path.starts_with("/dev/") {
+        return false;
+    }
+    let resolved = normalize(&expand(path, base, home));
+    if !resolved.is_absolute() {
+        return false;
+    }
+    resolved == Path::new("/") || home.is_some_and(|h| normalize(h).starts_with(&resolved))
+}
+
+/// `path` with `.` and `..` folded away, without touching the filesystem.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn basename(word: &str) -> &str {
@@ -549,63 +621,72 @@ mod tests {
             "rg foo <<< \"$text\"",
             "rg foo <<EOF\nfoo\nEOF",
             "ps aux | grep -v grep | grep foo",
-            "cat x | timeout 60 rg -c foo -",
+            "cat x | rg -c foo -",
         ] {
             assert!(bash(command).is_none(), "{command}");
         }
     }
 
     #[test]
-    fn denies_a_directory_search_without_a_timeout() {
+    fn lets_a_project_search_run_unbounded() {
         for command in [
             "rg -n foo .",
             "rg foo src",
             "rg -e foo src/main.rs src",
-            "rg --files .",
-            "timeout 600 rg foo .",
-            "timeout 3m rg foo .",
-            "timeout $T rg foo .",
+            "rg --files",
+            "rg -g '!vendor' -t rust foo .",
             "grep -rn foo src",
             "grep -r foo",
             "find . -name '*.rs'",
+            "find -name '*.rs'",
             "fd -e rs",
+            "fd -e rs foo src",
             "git grep foo",
-            "git -C ../other grep -n foo",
-            "nice -n 5 rg foo .",
-            "rg foo 'src/*.rs'",
-            "rg foo missing-dir",
+            "rg foo ~/code/project",
+            "rg foo $HOME/code",
+            "find /tmp -name x",
+            "rg foo Cargo.toml",
+            "rg foo <(git show HEAD:Cargo.toml)",
+            "cd /tmp && rg foo .",
+        ] {
+            assert!(bash(command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn denies_an_unbounded_walk_of_root_or_home() {
+        for command in [
+            "rg foo /",
+            "rg foo ~",
+            "rg foo ~/",
+            "rg foo $HOME",
+            "rg --files ${HOME}",
+            "grep -rn foo /",
+            "find / -name '*.conf'",
+            "find -L ~ -name x",
+            "find ~/.. -name x",
+            "fd -e conf . /",
+            "cd ~ && rg foo .",
+            "cd / && find -name x",
+            "nice -n 5 rg foo /",
+            "timeout 600 find / -name x",
+            "timeout 3m rg foo ~",
+            "timeout $T rg foo /",
         ] {
             assert!(denied_unbounded(command), "{command}");
         }
     }
 
     #[test]
-    fn allows_a_bounded_directory_search() {
+    fn allows_a_bounded_walk_of_root_or_home() {
         for command in [
-            "timeout 60 rg -n foo .",
-            "timeout 110 rg foo src",
-            "timeout -k 5 1.5m rg foo .",
-            "timeout --signal=KILL 90 rg --files",
-            "LC_ALL=C timeout 60 grep -rn foo src",
-            "timeout 30 find . -name '*.rs'",
-            "timeout 30 git grep foo",
-            "sudo -u www timeout 60 rg foo /var/www",
-            "env RG=1 timeout 60 nice rg foo .",
-        ] {
-            assert!(bash(command).is_none(), "{command}");
-        }
-    }
-
-    #[test]
-    fn lets_a_search_of_named_files_through() {
-        for command in [
-            "rg foo Cargo.toml",
-            "rg -n -A 3 foo src/main.rs README.md",
-            "cd src && rg foo main.rs",
-            "rg foo /dev/null",
-            "rg foo <(git show HEAD:Cargo.toml)",
-            "grep -n foo Cargo.toml",
-            "grep foo src/main.rs",
+            "timeout 60 find / -name x",
+            "timeout 110 rg foo ~",
+            "timeout -k 5 1.5m rg foo /",
+            "timeout --signal=KILL 90 rg --files ~",
+            "LC_ALL=C timeout 60 grep -rn foo /",
+            "sudo -u www timeout 60 rg foo /",
+            "env RG=1 timeout 60 nice rg foo $HOME",
         ] {
             assert!(bash(command).is_none(), "{command}");
         }
@@ -613,23 +694,25 @@ mod tests {
 
     #[test]
     fn reads_option_values_as_options() {
-        // `-g` and `-t` take values, so `.` is the only path.
-        assert!(denied_unbounded("rg -g '!vendor' -t rust foo ."));
+        // `-g` and `-t` take values, so `/` is the only path.
+        assert!(denied_unbounded("rg -g '!vendor' -t rust foo /"));
         // `-A3` carries its value, so `foo` is the pattern and no path is left.
         assert!(denied_for_stdin("rg -nA3 foo"));
         // `--max-count=2` carries its value too.
         assert!(denied_for_stdin("rg --max-count=2 foo"));
+        // `-e` takes `/` as its value, so fd walks the working directory.
+        assert!(bash("fd -e / foo").is_none());
     }
 
     #[test]
     fn ignores_runners_given_files_and_trivial_runs() {
         for command in [
-            "timeout 30 fd -e rs | xargs rg foo",
+            "fd -e rs | xargs rg foo",
             "git ls-files | xargs -0 grep -n foo",
             "rg --version",
             "rg --type-list",
             "rg --help",
-            "echo rg foo",
+            "echo rg foo /",
             "cargo test -q search_budget",
             "git log --grep foo",
             "rg 'unterminated",
