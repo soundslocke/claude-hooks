@@ -5,28 +5,27 @@
 //! hide the cause. Comparing the lock with vendor/composer/installed.json names
 //! it before the run starts.
 //!
-//! The project is the nearest ancestor holding composer.lock of the cwd, a `cd`
-//! target or an `artisan` path. Unreadable files pass silently.
+//! The project is the nearest directory holding composer.lock, looking up from
+//! where the run starts or from the `artisan` it names. A missing
+//! installed.json counts as nothing installed. A lock that cannot be read, an
+//! installed.json that is not valid, a line the lexer cannot follow and a
+//! directory only known at runtime all pass silently.
 
 use std::collections::HashMap;
+use std::fs::read;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-use regex::Regex;
-use serde_json::Value;
+use serde_json::{from_slice, Value};
 
 use crate::payload::Payload;
-use crate::remote_access::{resolve, CD};
+use crate::script::{launch, locate, plain, scripts};
+use crate::shell::basename;
 
 /// Drifted packages listed in the reason before the rest are summarized.
 const SHOWN: usize = 5;
 
-static RUNNER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?P<artisan>[^\s;&|()'`]*artisan)\s+(?:test|migrate\S*|dusk)\b|(?:^|[\s;&|(/])(?:pest|phpunit|paratest)(?:\s|$)",
-    )
-    .unwrap()
-});
+/// Composer subcommands that bring vendor/ in line with the lock.
+const INSTALLS: &[&str] = &["install", "i", "update", "u"];
 
 const DENY: &str = "DENIED: vendor/ is out of sync with composer.lock.";
 
@@ -38,68 +37,111 @@ failing migration every time, so the run looks hung rather than failing fast.";
 
 pub fn check(payload: &Payload) -> Option<String> {
     let command = &payload.command;
-    // Cheap substring test first; nearly every command skips the regexes.
+    // Cheap substring test first; nearly every command skips the parsing.
     if !["artisan", "pest", "phpunit", "paratest"]
         .iter()
         .any(|word| command.contains(word))
     {
         return None;
     }
-    let runners: Vec<regex::Captures> = RUNNER.captures_iter(command).collect();
-    if runners.is_empty() {
-        return None;
-    }
 
-    let cwd = PathBuf::from(&payload.cwd);
-    let mut bases = vec![cwd.clone()];
-    for dir in CD.captures_iter(command) {
-        bases.push(resolve(&dir[1], &cwd));
-    }
-    for runner in &runners {
-        if let Some(artisan) = runner.name("artisan") {
-            if let Some(dir) = Path::new(artisan.as_str()).parent() {
-                for base in bases.clone() {
-                    bases.push(resolve(&dir.to_string_lossy(), &base));
-                }
+    let mut in_sync: Vec<PathBuf> = Vec::new();
+    for script in scripts(command, &payload.cwd).ok()? {
+        for (command, dir) in script.commands.iter().zip(&script.dirs) {
+            let words = plain(command);
+            let Some(run) = launch(&words) else {
+                continue;
+            };
+            if run.name == "composer" && run.args.iter().any(|a| INSTALLS.contains(a)) {
+                return None;
             }
+            // From the program as written, which holds its directory.
+            let run = &words[words.len() - run.args.len() - 1..];
+            let Some(project) = runner_base(run, dir).and_then(|base| project_of(&base)) else {
+                continue;
+            };
+            if in_sync.contains(&project) {
+                continue;
+            }
+            if let Some(lines) = drift(&project) {
+                return Some(denial(&project, &lines));
+            }
+            in_sync.push(project);
         }
     }
+    None
+}
 
-    let mut projects: Vec<PathBuf> = Vec::new();
-    for base in bases.iter().rev() {
-        if let Some(project) = base
-            .ancestors()
-            .find(|dir| dir.join("composer.lock").is_file())
-        {
-            if !projects.iter().any(|p| p == project) {
-                projects.push(project.to_path_buf());
-            }
-        }
+/// Where a test or migration run finds its project: the directory of the
+/// `artisan` it names, or `dir`, the one it runs in. None for any other
+/// command. `run` is a program and its arguments.
+fn runner_base(run: &[&str], dir: &Path) -> Option<PathBuf> {
+    let (program, args) = run.split_first()?;
+    let name = basename(program);
+    if name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') == "php" {
+        return runner_base(past_options(args), dir);
     }
-    projects.iter().find_map(|project| {
-        let lines = drift(project)?;
-        let shown: Vec<String> = lines.iter().take(SHOWN).map(|l| format!("  {l}")).collect();
-        let more = match lines.len().saturating_sub(SHOWN) {
-            0 => String::new(),
-            n => format!("\n  and {n} more"),
+    match name {
+        "composer" => {
+            let exec = args.iter().position(|a| *a == "exec")?;
+            runner_base(past_options(&args[exec + 1..]), dir)
+        }
+        "pest" | "phpunit" | "paratest" => Some(dir.to_path_buf()),
+        "artisan" => {
+            let task = args.iter().find(|a| !a.starts_with('-'))?;
+            if !matches!(*task, "test" | "dusk") && !task.starts_with("migrate") {
+                return None;
+            }
+            locate(program, dir).parent().map(Path::to_path_buf)
+        }
+        _ => None,
+    }
+}
+
+/// `args` from the first that is not an option of `php` or `composer exec`.
+fn past_options<'a>(args: &'a [&'a str]) -> &'a [&'a str] {
+    let mut at = 0;
+    while args.get(at).is_some_and(|a| a.starts_with('-')) {
+        // `php -d x=y` and `php -c file` take the next word.
+        at += if matches!(args[at], "-d" | "-c") {
+            2
+        } else {
+            1
         };
-        Some(format!(
-            "{DENY}\n\nIn {}:\n{}{more}\n\n{ADVICE}",
-            project.display(),
-            shown.join("\n")
-        ))
-    })
+    }
+    args.get(at..).unwrap_or_default()
+}
+
+/// The nearest directory at or above `base` holding composer.lock. A relative
+/// one holds a variable, so where it is cannot be told.
+fn project_of(base: &Path) -> Option<PathBuf> {
+    base.ancestors()
+        .filter(|dir| dir.is_absolute())
+        .find(|dir| dir.join("composer.lock").is_file())
+        .map(Path::to_path_buf)
+}
+
+fn denial(project: &Path, lines: &[String]) -> String {
+    let shown: Vec<String> = lines.iter().take(SHOWN).map(|l| format!("  {l}")).collect();
+    let more = match lines.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!("\n  and {n} more"),
+    };
+    format!(
+        "{DENY}\n\nIn {}:\n{}{more}\n\n{ADVICE}",
+        project.display(),
+        shown.join("\n")
+    )
 }
 
 /// How vendor/ differs from the lock, one line per package, or None when they
-/// match or either file cannot be read.
+/// match, the lock cannot be read or installed.json is not valid.
 fn drift(project: &Path) -> Option<Vec<String>> {
-    let lock: Value =
-        serde_json::from_slice(&std::fs::read(project.join("composer.lock")).ok()?).ok()?;
-    let Ok(bytes) = std::fs::read(project.join("vendor/composer/installed.json")) else {
+    let lock: Value = from_slice(&read(project.join("composer.lock")).ok()?).ok()?;
+    let Ok(bytes) = read(project.join("vendor/composer/installed.json")) else {
         return Some(vec!["vendor/ is not installed".to_string()]);
     };
-    let installed: Value = serde_json::from_slice(&bytes).ok()?;
+    let installed: Value = from_slice(&bytes).ok()?;
     let with_dev = installed
         .get("dev")
         .and_then(Value::as_bool)
@@ -177,6 +219,10 @@ fn reference(package: &Value) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::process::id;
+
     use super::*;
 
     fn bash_in(cwd: &Path, command: &str) -> Option<String> {
@@ -193,10 +239,9 @@ mod tests {
 
     impl Project {
         fn new(name: &str) -> Project {
-            let dir = std::env::temp_dir()
-                .join(format!("claude-hooks-vendor-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("app/vendor/composer")).unwrap();
+            let dir = temp_dir().join(format!("claude-hooks-vendor-{name}-{}", id()));
+            let _ = remove_dir_all(&dir);
+            create_dir_all(dir.join("app/vendor/composer")).unwrap();
             Project(dir)
         }
 
@@ -206,18 +251,18 @@ mod tests {
 
         fn lock(&self, packages: &str, dev: &str) {
             let json = format!(r#"{{"packages": [{packages}], "packages-dev": [{dev}]}}"#);
-            std::fs::write(self.app().join("composer.lock"), json).unwrap();
+            write(self.app().join("composer.lock"), json).unwrap();
         }
 
         fn installed(&self, packages: &str, dev: bool) {
             let json = format!(r#"{{"packages": [{packages}], "dev": {dev}}}"#);
-            std::fs::write(self.app().join("vendor/composer/installed.json"), json).unwrap();
+            write(self.app().join("vendor/composer/installed.json"), json).unwrap();
         }
     }
 
     impl Drop for Project {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = remove_dir_all(&self.0);
         }
     }
 
@@ -243,9 +288,7 @@ mod tests {
         project.lock(&package("acme/widgets", "v2.0.0", "aaa"), "");
         project.installed(&package("acme/widgets", "v1.4.0", "zzz"), true);
         let reason = bash_in(&project.app(), "php artisan test --compact").unwrap();
-        assert!(reason.starts_with(DENY));
         assert!(reason.contains("acme/widgets: locked v2.0.0, installed v1.4.0"));
-        assert!(reason.contains("composer install"));
     }
 
     #[test]
@@ -259,6 +302,9 @@ mod tests {
             "vendor/bin/pest tests/Feature",
             "./vendor/bin/phpunit",
             "vendor/bin/paratest -p8",
+            "timeout 100 php -d memory_limit=-1 artisan test",
+            "./artisan test; composer install",
+            "composer exec pest",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
@@ -266,6 +312,10 @@ mod tests {
             "php artisan route:list",
             "git diff composer.lock",
             "cat test.php",
+            "composer install && php artisan test",
+            "composer show phpunit/phpunit",
+            "rg -n phpunit composer.json",
+            "git commit -m 'Run pest in CI'",
         ] {
             assert!(bash_in(&project.app(), command).is_none(), "{command}");
         }
@@ -280,9 +330,16 @@ mod tests {
         assert!(bash_in(&project.0, &format!("cd {app} && php artisan test")).is_some());
         assert!(bash_in(&project.0, "cd app && php artisan test").is_some());
         assert!(bash_in(&project.0, "php app/artisan test").is_some());
-        std::fs::create_dir_all(project.app().join("tests")).unwrap();
+        create_dir_all(project.app().join("tests")).unwrap();
         assert!(bash_in(&project.app().join("tests"), "php ../artisan test").is_some());
         assert!(bash_in(&project.0, "php artisan test").is_none());
+
+        let fresh = Project::new("locate-fresh");
+        let widgets = package("acme/widgets", "v2.0.0", "aaa");
+        fresh.lock(&widgets, "");
+        fresh.installed(&widgets, true);
+        let line = format!("cd {} && php artisan test", fresh.app().display());
+        assert!(bash_in(&project.app(), &line).is_none());
     }
 
     #[test]

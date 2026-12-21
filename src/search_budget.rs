@@ -7,50 +7,36 @@
 //! to the background instead of killed, and a runaway search runs on unseen.
 //!
 //! Denied shapes:
-//!   - `rg`, `ag`, `ack` or a plain `grep` given no path, first in its
-//!     pipeline and with no `<` redirect or heredoc: it reads stdin instead
-//!     of searching the directory.
+//!   - `rg`, `ag`, `ack` or a plain `grep` given no path and no stdin, by a
+//!     pipe, a `<` redirect, a heredoc or whatever it runs inside: it reads
+//!     the shell's stdin instead of searching the directory. One given
+//!     `"$@"` or `"${args[@]}"` passes, since that may hold a path.
 //!   - `rg`, `ag`, `ack`, `fd`, `find` or a recursive `grep` that walks the
 //!     filesystem root or the home directory or an ancestor of it, unless it
 //!     runs under `timeout` of at most 110 seconds. Those trees take minutes
-//!     to walk. A search of a project or any subdirectory passes unbounded,
+//!     to walk. One limited to a depth of 2 or less passes, since it finishes
+//!     at once. A search of a project or any subdirectory passes unbounded,
 //!     since it finishes in seconds, and so does one `xargs` runs.
 //!
-//! A line the parser cannot follow passes: this guard prefers a miss to a
-//! wrong denial.
+//! A search inside `bash -c` or other text a shell runs is checked the same
+//! way, and a `timeout` around that shell bounds it. A line the parser cannot
+//! follow passes: this guard prefers a miss to a wrong denial.
 
-use std::env::var;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use crate::payload::Payload;
-use crate::remote_access::{program_index, resolve, CD};
-use crate::shell::{lex, Command};
+use crate::script::{has_stdin, home, is_partial, launch, locate, plain, scripts, tighter, Script};
 
 /// Under the Bash tool's two minutes, so `timeout` kills a search first.
 pub const MAX_SECONDS: f64 = 110.0;
 
-/// Programs that run the rest of their words as a command, each with the
-/// options that take the next word as their value.
-const WRAPPERS: &[(&str, &[&str])] = &[
-    ("env", &["-u", "-C", "--unset", "--chdir"]),
-    ("nice", &["-n", "--adjustment"]),
-    ("ionice", &["-c", "-n", "-p", "--class", "--classdata"]),
-    (
-        "sudo",
-        &["-u", "-g", "-C", "-h", "-p", "-U", "--user", "--group"],
-    ),
-    ("stdbuf", &["-i", "-o", "-e"]),
-    ("time", &["-f", "-o", "--format", "--output"]),
-    ("command", &[]),
-    ("nohup", &[]),
-    ("exec", &["-a"]),
-];
-/// `timeout` options that take the next word as their value.
-const TIMEOUT_VALUES: &[&str] = &["-k", "-s", "--kill-after", "--signal"];
-/// Runners that hand a search the files to read.
-const FILE_FEEDERS: &[&str] = &["xargs", "parallel"];
+/// The deepest walk of a broad tree that finishes at once.
+const SHALLOW: usize = 2;
 /// `find` options that come before its paths, with `-D` taking a value.
 const FIND_LEADING: &[&str] = &["-H", "-L", "-P"];
+/// Expansions to any number of words, so an argument holding one may hold a
+/// path.
+const SPREADS: &[&str] = &["$@", "$*", "[@]", "[*]"];
 
 /// How a searcher's arguments read.
 struct Grammar {
@@ -61,6 +47,8 @@ struct Grammar {
     pattern_options: &'static [&'static str],
     /// Options that list files instead of searching, so there is no pattern.
     listing_options: &'static [&'static str],
+    /// Options whose value limits how deep it walks.
+    depth_options: &'static [&'static str],
     /// Options after which the program only prints something and exits.
     trivial_options: &'static [&'static str],
 }
@@ -106,6 +94,7 @@ const RG: Grammar = Grammar {
     ],
     pattern_options: &["-e", "-f", "--regexp", "--file"],
     listing_options: &["--files"],
+    depth_options: &["-d", "--max-depth", "--maxdepth"],
     trivial_options: &[
         "-h",
         "-V",
@@ -135,6 +124,7 @@ const AG: Grammar = Grammar {
     ],
     pattern_options: &["-g"],
     listing_options: &["-l"],
+    depth_options: &["--depth"],
     trivial_options: &["-h", "-V", "--help", "--version", "--list-file-types"],
 };
 
@@ -154,6 +144,7 @@ const ACK: Grammar = Grammar {
     ],
     pattern_options: &["-g", "--match"],
     listing_options: &["-f"],
+    depth_options: &[],
     trivial_options: &["--help", "--version", "--help-types"],
 };
 
@@ -178,6 +169,7 @@ const GREP: Grammar = Grammar {
     ],
     pattern_options: &["-e", "-f", "--regexp", "--file"],
     listing_options: &[],
+    depth_options: &[],
     trivial_options: &["-V", "--help", "--version"],
 };
 
@@ -209,6 +201,7 @@ const FD: Grammar = Grammar {
     ],
     pattern_options: &[],
     listing_options: &[],
+    depth_options: &["-d", "--max-depth", "--exact-depth"],
     trivial_options: &["-h", "-V", "--help", "--version"],
 };
 
@@ -218,14 +211,13 @@ const RECURSIVE: &[&str] = &["-r", "-R", "--recursive", "--dereference-recursive
 struct Search {
     /// The program as a reason names it, such as `rg` or `find`.
     program: &'static str,
-    /// The `timeout` it runs under: None without one, Some(None) when its
-    /// duration cannot be read.
-    timeout: Option<Option<f64>>,
+    /// The seconds a `timeout` in front of it allows, if they can be read.
+    timeout: Option<f64>,
     /// What it walks or reads, with `.` for the working directory when it
-    /// walks that unnamed.
+    /// walks that unnamed. Empty when it reads stdin.
     paths: Vec<String>,
-    /// Given no path, it reads stdin.
-    reads_stdin: bool,
+    /// How deep it walks, when it is told.
+    depth: Option<usize>,
 }
 
 pub fn check(payload: &Payload) -> Option<String> {
@@ -237,37 +229,34 @@ pub fn check(payload: &Payload) -> Option<String> {
     {
         return None;
     }
-    let commands = lex(command).ok()?;
-    let home = var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    let base = base(payload, home.as_deref());
-    for (i, current) in commands.iter().enumerate() {
-        let Some(search) = search(current) else {
+    let home = home();
+    scripts(command, &payload.cwd)
+        .ok()?
+        .iter()
+        .find_map(|script| check_script(script, home.as_deref()))
+}
+
+fn check_script(script: &Script, home: Option<&Path>) -> Option<String> {
+    for (i, command) in script.commands.iter().enumerate() {
+        let Some(search) = search(&plain(command)) else {
             continue;
         };
-        if search.paths.is_empty() && search.reads_stdin {
-            let fed = commands[..i].iter().any(|c| c.pipeline == current.pipeline)
-                || current.words.iter().any(|w| w.input)
-                || !current.heredocs.is_empty();
-            if !fed {
+        if search.paths.is_empty() {
+            if !script.fed && !has_stdin(&script.commands, i) {
                 return Some(stdin_reason(search.program));
             }
             continue;
         }
-        let Some(root) = search
+        let bounded =
+            tighter(script.timeout, search.timeout).is_some_and(|s| s > 0.0 && s <= MAX_SECONDS);
+        if bounded || search.depth.is_some_and(|depth| depth <= SHALLOW) {
+            continue;
+        }
+        let root = search
             .paths
             .iter()
-            .find(|p| is_broad(p, &base, home.as_deref()))
-        else {
-            continue;
-        };
-        let bounded = search
-            .timeout
-            .flatten()
-            .is_some_and(|s| s > 0.0 && s <= MAX_SECONDS);
-        if !bounded {
+            .find(|p| !is_partial(command, p) && is_broad(p, &script.dirs[i], home));
+        if let Some(root) = root {
             return Some(broad_reason(search.program, root));
         }
     }
@@ -298,92 +287,60 @@ mean, or bound the walk under `timeout` of at most {MAX_SECONDS} seconds:
     )
 }
 
-/// The search `command` runs, past any wrapper, if it runs one.
-fn search(command: &Command) -> Option<Search> {
-    let start = program_index(&command.words)?;
-    let words: Vec<&str> = command.words[start..]
-        .iter()
-        .filter(|w| !w.redirect)
-        .map(|w| w.text.as_str())
-        .collect();
-
-    let mut at = 0;
-    let mut timeout = None;
-    loop {
-        let name = basename(words.get(at)?);
-        if name == "timeout" {
-            let (duration, next) = timeout_duration(&words, at + 1)?;
-            timeout = Some(duration);
-            at = next;
-        } else if FILE_FEEDERS.contains(&name) {
-            return None;
-        } else if let Some((_, values)) = WRAPPERS.iter().find(|(w, _)| *w == name) {
-            at = skip_options(&words, at + 1, values);
-        } else {
-            break;
-        }
-    }
-
-    let args = &words[at + 1..];
-    let (program, grammar, reads_stdin): (&'static str, &Grammar, bool) = match basename(words[at])
-    {
+/// The search a command's words run, past any wrapper, if they run one. One
+/// that `xargs` or `parallel` runs is given the files to read, so it is none.
+fn search(words: &[&str]) -> Option<Search> {
+    let launch = launch(words)?;
+    let args = launch.args;
+    let timeout = launch.timeout;
+    let (program, grammar, reads_stdin): (&'static str, &Grammar, bool) = match launch.name {
         "rg" => ("rg", &RG, true),
         "ag" => ("ag", &AG, true),
         "ack" => ("ack", &ACK, true),
         "grep" | "egrep" | "fgrep" => ("grep", &GREP, true),
         "fd" | "fdfind" => ("fd", &FD, false),
         "find" => {
+            let depth = args.iter().position(|a| *a == "-maxdepth");
             return Some(Search {
                 program: "find",
                 timeout,
                 paths: or_here(find_paths(args)),
-                reads_stdin: false,
+                depth: depth.and_then(|at| args.get(at + 1)?.parse().ok()),
             });
         }
         _ => return None,
     };
 
     let parsed = parse(args, grammar)?;
-    let listing = parsed
-        .options
+    let listing = parsed.has(grammar.listing_options);
+    let patterned = parsed.has(grammar.pattern_options);
+    let depth = parsed.depth;
+    let spread = parsed
+        .positionals
         .iter()
-        .any(|o| grammar.listing_options.contains(&o.as_str()));
-    let patterned = parsed
-        .options
-        .iter()
-        .any(|o| grammar.pattern_options.contains(&o.as_str()));
-    let paths = if listing || patterned {
+        .any(|p| SPREADS.iter().any(|spread| p.contains(spread)));
+    let recursive = program == "grep" && parsed.has(RECURSIVE);
+    let paths: Vec<String> = if listing || patterned {
         parsed.positionals
     } else {
         parsed.positionals.into_iter().skip(1).collect()
     };
 
-    if program == "grep" {
-        let recursive = parsed
-            .options
-            .iter()
-            .any(|o| RECURSIVE.contains(&o.as_str()));
-        if recursive {
-            // A recursive grep given no path searches the working directory.
-            return Some(Search {
-                program: "grep -r",
-                timeout,
-                paths: or_here(paths),
-                reads_stdin: false,
-            });
-        }
-        // A plain grep of named files is no directory search.
-        if !paths.is_empty() {
-            return None;
-        }
+    // A plain grep of named files is no directory search.
+    if program == "grep" && !recursive && !paths.is_empty() {
+        return None;
     }
-    // A listing, or fd, walks the working directory instead of reading stdin.
-    let reads_stdin = reads_stdin && !listing;
+    // A listing, fd or a recursive grep walks the working directory instead
+    // of reading stdin.
+    let reads_stdin = reads_stdin && !listing && !recursive;
+    if reads_stdin && paths.is_empty() && spread {
+        return None;
+    }
     Some(Search {
-        program,
+        program: if recursive { "grep -r" } else { program },
         timeout,
         paths: if reads_stdin { paths } else { or_here(paths) },
-        reads_stdin,
+        depth,
     })
 }
 
@@ -416,162 +373,85 @@ fn find_paths(args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The duration of a `timeout` whose options start at `at`, and where the
-/// command it runs starts. None when nothing follows.
-fn timeout_duration(words: &[&str], mut at: usize) -> Option<(Option<f64>, usize)> {
-    while let Some(word) = words.get(at) {
-        if !word.starts_with('-') || *word == "-" {
-            break;
-        }
-        at += if TIMEOUT_VALUES.contains(word) { 2 } else { 1 };
-    }
-    let duration = words.get(at)?;
-    Some((seconds(duration), at + 1))
-}
-
-/// A `timeout` duration such as `90`, `1.5m` or `2h`, in seconds.
-fn seconds(duration: &str) -> Option<f64> {
-    let (number, scale) = match duration.char_indices().last()? {
-        (i, 's') => (&duration[..i], 1.0),
-        (i, 'm') => (&duration[..i], 60.0),
-        (i, 'h') => (&duration[..i], 3_600.0),
-        (i, 'd') => (&duration[..i], 86_400.0),
-        _ => (duration, 1.0),
-    };
-    number.parse::<f64>().ok().map(|n| n * scale)
-}
-
-/// Where the command a wrapper runs starts, past its options and any
-/// `VAR=value` assignments.
-fn skip_options(words: &[&str], mut at: usize, values: &[&str]) -> usize {
-    while let Some(word) = words.get(at) {
-        if *word == "--" {
-            return at + 1;
-        }
-        if word.starts_with('-') && *word != "-" {
-            at += if values.contains(word) { 2 } else { 1 };
-        } else if is_assignment(word) {
-            at += 1;
-        } else {
-            break;
-        }
-    }
-    at
-}
-
 struct Parsed {
     /// Every option given, long ones without any `=value`, short ones split
     /// out of their clusters as `-x`.
     options: Vec<String>,
     positionals: Vec<String>,
+    /// The value of the last depth option, when it is a number.
+    depth: Option<usize>,
+}
+
+impl Parsed {
+    /// Whether any of `options` was given.
+    fn has(&self, options: &[&str]) -> bool {
+        self.options.iter().any(|o| options.contains(&o.as_str()))
+    }
 }
 
 /// A searcher's arguments split into options and positionals. None when it
 /// only prints help or a version.
 fn parse(args: &[&str], grammar: &Grammar) -> Option<Parsed> {
-    let mut options = Vec::new();
-    let mut positionals = Vec::new();
+    let mut parsed = Parsed {
+        options: Vec::new(),
+        positionals: Vec::new(),
+        depth: None,
+    };
     let mut at = 0;
     while let Some(arg) = args.get(at) {
+        let next = args.get(at + 1).copied();
+        let mut value = None;
         if *arg == "--" {
-            positionals.extend(args[at + 1..].iter().map(|a| a.to_string()));
+            let rest = args[at + 1..].iter();
+            parsed.positionals.extend(rest.map(|a| a.to_string()));
             break;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            let (name, valued) = match long.split_once('=') {
-                Some((name, _)) => (format!("--{name}"), true),
-                None => (format!("--{long}"), false),
+            let (name, given) = match long.split_once('=') {
+                Some((name, given)) => (format!("--{name}"), Some(given)),
+                None => (format!("--{long}"), None),
             };
-            if !valued && grammar.long_values.contains(&name.as_str()) {
+            value = given;
+            if given.is_none() && grammar.long_values.contains(&name.as_str()) {
+                value = next;
                 at += 1;
             }
-            options.push(name);
+            parsed.options.push(name);
         } else if let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (i, flag) in cluster.char_indices() {
-                options.push(format!("-{flag}"));
+                parsed.options.push(format!("-{flag}"));
                 if grammar.short_values.contains(flag) {
-                    if i + flag.len_utf8() == cluster.len() {
+                    let given = &cluster[i + flag.len_utf8()..];
+                    value = Some(given);
+                    if given.is_empty() {
+                        value = next;
                         at += 1;
                     }
                     break;
                 }
             }
         } else {
-            positionals.push(arg.to_string());
+            parsed.positionals.push(arg.to_string());
+        }
+        let limits = |option: &String| grammar.depth_options.contains(&option.as_str());
+        if value.is_some() && parsed.options.last().is_some_and(limits) {
+            parsed.depth = value.and_then(|v| v.parse().ok());
         }
         at += 1;
     }
-    if options
-        .iter()
-        .any(|o| grammar.trivial_options.contains(&o.as_str()))
-    {
-        return None;
-    }
-    Some(Parsed {
-        options,
-        positionals,
-    })
-}
-
-/// The directory a relative path is under: the last `cd` target, or the
-/// working directory.
-fn base(payload: &Payload, home: Option<&Path>) -> PathBuf {
-    let cwd = PathBuf::from(&payload.cwd);
-    match CD.captures_iter(&payload.command).last() {
-        Some(dir) => expand(&dir[1], &cwd, home),
-        None => cwd,
-    }
-}
-
-/// `path` resolved against `base`, with `~` and `$HOME` read as home.
-fn expand(path: &str, base: &Path, home: Option<&Path>) -> PathBuf {
-    let bare_home = matches!(path.trim_end_matches('/'), "~" | "$HOME" | "${HOME}");
-    match home {
-        Some(home) if bare_home => home.to_path_buf(),
-        _ => resolve(path, base),
-    }
+    (!parsed.has(grammar.trivial_options)).then_some(parsed)
 }
 
 /// Whether `path` is the filesystem root, or the home directory or one of
 /// its ancestors: a tree that takes minutes to walk.
-fn is_broad(path: &str, base: &Path, home: Option<&Path>) -> bool {
+fn is_broad(path: &str, dir: &Path, home: Option<&Path>) -> bool {
     // Stdin, a device, or a process substitution, which reads as an empty word.
     if path.is_empty() || path == "-" || path.starts_with("/dev/") {
         return false;
     }
-    let resolved = normalize(&expand(path, base, home));
-    if !resolved.is_absolute() {
-        return false;
-    }
-    resolved == Path::new("/") || home.is_some_and(|h| normalize(h).starts_with(&resolved))
-}
-
-/// `path` with `.` and `..` folded away, without touching the filesystem.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn basename(word: &str) -> &str {
-    Path::new(word)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(word)
-}
-
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
+    let resolved = locate(path, dir);
+    resolved.is_absolute()
+        && (resolved == Path::new("/") || home.is_some_and(|h| h.starts_with(&resolved)))
 }
 
 #[cfg(test)]
@@ -608,6 +488,8 @@ mod tests {
             "timeout 60 ag foo",
             "grep -n foo",
             "x=$(timeout 60 rg -l foo)",
+            "for t in a b; do echo $t; rg -c \"$t\"; done | head",
+            "bash -c 'rg foo'",
         ] {
             assert!(denied_for_stdin(command), "{command}");
         }
@@ -622,6 +504,13 @@ mod tests {
             "rg foo <<EOF\nfoo\nEOF",
             "ps aux | grep -v grep | grep foo",
             "cat x | rg -c foo -",
+            "git log | rg foo | head -5 && echo done",
+            "make 2> >(grep -v warning >&2)",
+            "clean() { grep -v noise; }; make | clean",
+            "{ head -1; grep foo; } < notes.txt",
+            "cat <<EOF | grep -c foo && echo hi\nfoo\nEOF",
+            "rg -n \"$@\"",
+            "args=(-n foo src); rg \"${args[@]}\"",
         ] {
             assert!(bash(command).is_none(), "{command}");
         }
@@ -648,6 +537,12 @@ mod tests {
             "rg foo Cargo.toml",
             "rg foo <(git show HEAD:Cargo.toml)",
             "cd /tmp && rg foo .",
+            "rg foo .; cd ~",
+            "(cd ~ && ls); rg foo .",
+            "find \"$(dirname x)/..\" -name x",
+            "find ~ -maxdepth 1 -name '.z*'",
+            "rg --max-depth 1 foo ~",
+            "fd -d1 x ~",
         ] {
             assert!(bash(command).is_none(), "{command}");
         }
@@ -672,6 +567,10 @@ mod tests {
             "timeout 600 find / -name x",
             "timeout 3m rg foo ~",
             "timeout $T rg foo /",
+            "cd \"$HOME\" && rg foo .",
+            "cd && find . -name x",
+            "bash -c 'find / -name x'",
+            "find / -maxdepth 3 -name x",
         ] {
             assert!(denied_unbounded(command), "{command}");
         }
@@ -687,6 +586,7 @@ mod tests {
             "LC_ALL=C timeout 60 grep -rn foo /",
             "sudo -u www timeout 60 rg foo /",
             "env RG=1 timeout 60 nice rg foo $HOME",
+            "timeout 60 bash -c 'find / -name x'",
         ] {
             assert!(bash(command).is_none(), "{command}");
         }
@@ -709,6 +609,7 @@ mod tests {
         for command in [
             "fd -e rs | xargs rg foo",
             "git ls-files | xargs -0 grep -n foo",
+            "command -v rg",
             "rg --version",
             "rg --type-list",
             "rg --help",

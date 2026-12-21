@@ -10,19 +10,24 @@
 //! A quoted mention, as in `rg 'npx gulp'` or a commit message, is one word
 //! and does not match, and the arguments of a reader or printer such as
 //! `rg gulp` or `echo gulp` are data. The text a shell runs is checked the
-//! same way: a `-c` string, `eval` and `watch` arguments, a heredoc a shell
-//! reads, and text piped into a shell. A line the parser cannot follow is
-//! matched as plain text, so a miss there costs a wrong denial, never a
-//! command that should have been stopped.
+//! same way: a `-c` string, `eval` and `watch` arguments, a heredoc or
+//! here-string a shell reads, and text piped into a shell. A line the parser
+//! cannot follow is matched as plain text, so a miss there costs a wrong
+//! denial, never a command that should have been stopped.
+//!
+//! A rule's `within` is checked against the directory each command runs in,
+//! after any `cd` before it, or the working directory when a `cd` goes
+//! somewhere only known at runtime. For a line the parser cannot follow, any
+//! directory it moves to counts.
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::payload::Payload;
-use crate::remote_access::{data_starts, program_index, resolve, CD, INERT};
-use crate::shell::{lex, Command};
+use crate::remote_access::{data_starts, program_index, INERT};
+use crate::script::{plain_text, scripts, PlainText};
+use crate::shell::{basename, is_assignment, unquote, Command};
 
 pub(crate) struct Rule {
     /// Commands to deny, each as words: the program, then the words its
@@ -35,33 +40,35 @@ pub(crate) struct Rule {
 
 include!(concat!(env!("OUT_DIR"), "/command_rules.rs"));
 
-/// Shells, whose input, heredocs and `-c` strings are commands.
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "nu"];
-/// Programs that run their arguments, joined, as a command line.
-const EVALUATORS: &[&str] = &["eval", "watch"];
-/// How deep command strings inside command strings are followed.
-const MAX_DEPTH: usize = 4;
-
-/// Separators between words, once quotes and backslashes are removed, for a
-/// line the parser cannot follow.
-static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s;&|()<>`]+").unwrap());
+/// The words of one command that could run, and where it could run.
+struct Run {
+    words: Vec<String>,
+    dirs: Vec<PathBuf>,
+}
 
 pub fn check(payload: &Payload) -> Option<String> {
     check_rules(payload, RULES)
 }
 
 fn check_rules(payload: &Payload, rules: &[Rule]) -> Option<String> {
-    let dirs = directories(payload);
-    let rules: Vec<&Rule> = rules.iter().filter(|rule| in_scope(rule, &dirs)).collect();
+    // Cheap substring test first; nearly every command skips the parse.
+    let bare = unquote(&payload.command.replace("\\\n", ""));
+    let rules: Vec<&Rule> = rules
+        .iter()
+        .filter(|rule| {
+            let mut nots = rule.not.iter();
+            nots.any(|not| not.iter().all(|word| bare.contains(word)))
+        })
+        .collect();
     if rules.is_empty() {
         return None;
     }
-    let runs = runs(&payload.command, 0);
+    let runs = runs(&payload.command, &payload.cwd);
     rules.iter().find_map(|rule| {
-        let denied = rule
-            .not
-            .iter()
-            .find(|not| runs.iter().any(|run| holds(run, not)))?;
+        let denied = rule.not.iter().find(|not| {
+            runs.iter()
+                .any(|run| holds(&run.words, not) && in_scope(rule, &run.dirs))
+        })?;
         Some(format!(
             "DENIED: `{}` here.\n\n{}",
             denied.join(" "),
@@ -70,24 +77,40 @@ fn check_rules(payload: &Payload, rules: &[Rule]) -> Option<String> {
     })
 }
 
-/// The words of each command in `text` that could run, in order, and those
-/// of every command line a shell would run from it.
-fn runs(text: &str, depth: usize) -> Vec<Vec<String>> {
-    let Ok(commands) = lex(text) else {
-        return vec![plain_words(text)];
+/// Each command in `text`, and in every command line a shell would run from
+/// it.
+fn runs(text: &str, cwd: &str) -> Vec<Run> {
+    let Ok(scripts) = scripts(text, cwd) else {
+        return unread_runs(plain_text(text, Path::new(cwd)));
     };
-    let data = data_starts(&commands);
     let mut found = Vec::new();
-    for (i, command) in commands.iter().enumerate() {
-        let words = live_words(command, data[i]);
-        if depth < MAX_DEPTH {
-            for line in shell_input(&commands, i, &words) {
-                found.extend(runs(&line, depth + 1));
-            }
+    for script in scripts {
+        let data = data_starts(&script.commands);
+        for (i, command) in script.commands.iter().enumerate() {
+            let dir = &script.dirs[i];
+            // One that starts with a variable is not known.
+            let known = dir.is_absolute();
+            found.push(Run {
+                words: live_words(command, data[i]),
+                dirs: vec![if known { dir.clone() } else { cwd.into() }],
+            });
         }
-        found.push(words);
+        found.extend(script.unread.into_iter().flat_map(unread_runs));
     }
     found
+}
+
+/// The commands of a line the parser cannot follow, each of which could run
+/// in any directory the line moves to.
+fn unread_runs(text: PlainText) -> Vec<Run> {
+    let dirs = text.dirs;
+    text.commands
+        .into_iter()
+        .map(|words| Run {
+            words,
+            dirs: dirs.clone(),
+        })
+        .collect()
 }
 
 /// A command's words up to where its data starts, less redirect targets.
@@ -105,66 +128,6 @@ fn live_words(command: &Command, data: Option<usize>) -> Vec<String> {
         .iter()
         .filter(|w| !w.redirect)
         .map(|w| w.text.clone())
-        .collect()
-}
-
-/// The command lines a shell would run from command `i`: its `-c` string,
-/// the arguments `eval` or `watch` runs, and, when a shell is among its
-/// words, its heredocs and the arguments of whatever pipes into it.
-fn shell_input(commands: &[Command], i: usize, words: &[String]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for (j, word) in words.iter().enumerate().skip(1) {
-        if is_command_option(&words[j - 1]) {
-            lines.push(word.clone());
-        }
-        if let Some(value) = word.strip_prefix("--command=") {
-            lines.push(value.to_string());
-        }
-    }
-    let program = words.iter().position(|w| !is_assignment(w));
-    if let Some(at) = program.filter(|&at| EVALUATORS.contains(&basename(&words[at]))) {
-        lines.push(words[at + 1..].join(" "));
-    }
-    if words.iter().any(|w| SHELLS.contains(&basename(w))) {
-        let command = &commands[i];
-        lines.extend(command.heredocs.iter().map(|h| h.body.clone()));
-        for feeder in commands[..i]
-            .iter()
-            .filter(|c| c.pipeline == command.pipeline)
-        {
-            if let Some(at) = program_index(&feeder.words) {
-                let args: Vec<&str> = feeder.words[at + 1..]
-                    .iter()
-                    .filter(|w| !w.redirect)
-                    .map(|w| w.text.as_str())
-                    .collect();
-                lines.push(args.join(" "));
-            }
-        }
-    }
-    lines
-}
-
-/// Whether an option hands the next word to a shell: `-c`, or a cluster
-/// ending in it such as `-lc`, or `--command`.
-fn is_command_option(word: &str) -> bool {
-    word == "--command"
-        || word.strip_prefix('-').is_some_and(|flags| {
-            flags.ends_with('c') && flags.chars().all(|c| c.is_ascii_alphabetic())
-        })
-}
-
-/// The words of a line the parser cannot follow, quotes and backslashes
-/// removed.
-fn plain_words(text: &str) -> Vec<String> {
-    let bare: String = text
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect();
-    SEPARATORS
-        .split(&bare)
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
         .collect()
 }
 
@@ -209,26 +172,7 @@ fn package(word: &str) -> &str {
     }
 }
 
-fn basename(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
-}
-
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
-
-/// The cwd and every `cd` target in the command.
-fn directories(payload: &Payload) -> Vec<PathBuf> {
-    let cwd = PathBuf::from(&payload.cwd);
-    let mut dirs = vec![cwd.clone()];
-    for dir in CD.captures_iter(&payload.command) {
-        dirs.push(resolve(&dir[1], &cwd));
-    }
-    dirs
-}
-
+/// Whether a rule applies in any of `dirs`.
 fn in_scope(rule: &Rule, dirs: &[PathBuf]) -> bool {
     rule.within.is_empty()
         || rule.within.iter().any(|pattern| {
@@ -319,6 +263,9 @@ mod tests {
             "eval npx gulp x",
             "watch -n 5 'npx gulp x'",
             "bash <<EOF\nnpx gulp x\nEOF",
+            "cat <<'EOF' | bash\nnpx gulp x\nEOF",
+            "bash <<< 'npx gulp x'",
+            "bash -c \"npx gulp 'unterminated\"",
             "echo \"npx gulp x\" | bash",
             "printf '%s\\n' 'npx gulp' | sudo sh",
         ] {
@@ -372,6 +319,10 @@ mod tests {
         }
         for command in [
             "rg gulp src",
+            "timeout 60 rg gulp src",
+            "rg -n gulp src | sed 's/a/b/'",
+            "rg -n gulp package.json; node -v",
+            "rg -l gulp src | xargs wc -l",
             "ls node_modules/gulp",
             "echo gulp",
             "cd node_modules/gulp",
@@ -401,7 +352,24 @@ mod tests {
     fn scoped_rules_apply_only_within_their_directories() {
         assert!(bash_in("/home/u/code/other", "npx gulp").is_none());
         assert!(bash_in("/home/u/code/application", "npx gulp").is_some());
-        assert!(bash_in("/home/u/code/other", "cd /home/u/code/app && npx gulp").is_some());
+        for command in [
+            "cd /home/u/code/app && npx gulp",
+            "cd \"/home/u/code/app\" && npx gulp",
+            "cd ../app && npx gulp",
+            "cd /home/u/code && cd app && npx gulp",
+            "if true; then cd ../app; npx gulp; fi",
+            "bash -c 'cd ../app && npx gulp'",
+            "cd ../app && npx gulp 'unterminated",
+        ] {
+            assert!(
+                bash_in("/home/u/code/other", command).is_some(),
+                "{command}"
+            );
+        }
+        assert!(bash_in("/home/u/code/other", "(cd ../app && ls); npx gulp").is_none());
+        // A directory only known at runtime leaves the working directory.
+        assert!(bash_in(APP, "cd \"$DIR\" && npx gulp").is_some());
+        assert!(bash_in(APP, "cd \"$(pwd)/x\" && npx gulp").is_some());
     }
 
     #[test]

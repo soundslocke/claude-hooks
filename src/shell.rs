@@ -1,9 +1,13 @@
 //! Splits a bash command line into simple commands, well enough to tell
 //! which program each word is handed to. The tree-sitter bash grammar does
 //! the parsing; this module flattens its tree into commands and words with
-//! quotes and escapes removed. Input the grammar marks as an error is
-//! refused, and the caller then reads the line as plain text instead.
+//! quotes and escapes removed, leaving out comments. Input the grammar marks
+//! as an error is refused, and the caller then reads the line as plain text
+//! instead.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use tree_sitter::{Node, Parser};
 use tree_sitter_bash::LANGUAGE;
 
@@ -17,9 +21,26 @@ pub struct Command {
     pub heredocs: Vec<Heredoc>,
     /// Shared by the commands of one `|` pipeline.
     pub pipeline: usize,
+    /// Which part of its pipeline it runs in. Commands that run in turn
+    /// inside one part, as in `{ a; b; } | c`, share a stage.
+    pub stage: usize,
+    /// Something around it gives it stdin: a `>(...)`, a function's caller,
+    /// or a redirect on the group or loop it is in.
+    pub fed: bool,
+    /// The subshells and substitutions around it, outermost first. A `cd`
+    /// in one ends with it.
+    pub scopes: Vec<usize>,
     /// For a command inside `$(...)`, backticks or `<(...)`, the command whose
     /// word its output becomes.
     pub host: Option<usize>,
+}
+
+impl Command {
+    /// Whether this command's output is piped, directly or through others,
+    /// into `later`.
+    pub fn feeds(&self, later: &Command) -> bool {
+        self.pipeline == later.pipeline && self.stage < later.stage
+    }
 }
 
 pub struct Word {
@@ -31,6 +52,9 @@ pub struct Word {
     /// A redirect target the command reads as stdin, such as `in` in
     /// `< in`, or a here-string.
     pub input: bool,
+    /// A command substitution was left out of its text, so what it names is
+    /// not known.
+    pub partial: bool,
 }
 
 pub struct Heredoc {
@@ -45,20 +69,28 @@ pub struct Unlexable;
 
 /// The simple commands in `text`. A command's `host` indexes this list.
 pub fn lex(text: &str) -> Result<Vec<Command>, Unlexable> {
-    let (source, joins) = join_lines(text);
+    let (mut source, joins) = join_lines(text);
     let mut parser = Parser::new();
     parser
         .set_language(&LANGUAGE.into())
         .map_err(|_| Unlexable)?;
-    let tree = parser.parse(&source, None).ok_or(Unlexable)?;
+    let mut tree = parser.parse(&source, None).ok_or(Unlexable)?;
     if tree.root_node().has_error() {
-        return Err(Unlexable);
+        source = clear_openers(&source);
+        tree = parser.parse(&source, None).ok_or(Unlexable)?;
+        if tree.root_node().has_error() {
+            return Err(Unlexable);
+        }
     }
     let mut flat = Flattener {
         source: &source,
         joins,
         commands: Vec::new(),
         pipelines: 0,
+        stage: 0,
+        stages: 0,
+        scopes: Vec::new(),
+        scope_count: 0,
     };
     flat.walk(tree.root_node(), None, None);
     Ok(flat.commands)
@@ -67,22 +99,64 @@ pub fn lex(text: &str) -> Result<Vec<Command>, Unlexable> {
 /// `text` with each backslash-newline removed, as bash removes it before
 /// splitting words, so `npx gu\` and `lp` on the next line read as `gulp`.
 /// Also the byte offsets in the result where one was removed, to count the
-/// lines they took.
+/// lines they took. A comment ends at its newline whatever is before it.
 fn join_lines(text: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len());
     let mut joins = Vec::new();
-    let mut backslashes = 0;
-    for c in text.chars() {
-        if c == '\n' && backslashes % 2 == 1 {
-            out.pop();
-            joins.push(out.len());
-            backslashes = 0;
+    for line in text.split_inclusive('\n') {
+        out.push_str(line);
+        let Some(line) = line.strip_suffix('\n') else {
             continue;
+        };
+        let backslashes = line.len() - line.trim_end_matches('\\').len();
+        if backslashes % 2 == 1 && !line.trim_start().starts_with('#') {
+            out.truncate(out.len() - 2);
+            joins.push(out.len());
         }
-        backslashes = if c == '\\' { backslashes + 1 } else { 0 };
-        out.push(c);
     }
     (out, joins)
+}
+
+/// A heredoc opener with more on its line: what is before it, the opener, its
+/// delimiter, any redirects, and the rest.
+static OPENER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(.*[^<])(<<-?\s*['"]?([A-Za-z_]\w*)['"]?)((?:\s*(?:\d*[<>]&\d|&>>?\s*[^\s;|&()]+|\d*(?:>>?|<)\s*[^\s;|&()<>]+))*)\s*(.*)$"#,
+    )
+    .unwrap()
+});
+
+/// `text` with the two things the grammar cannot read after a heredoc opener
+/// moved, which changes nothing about what runs: a redirect, as in
+/// `cmd <<EOF 2>&1 | tail`, goes before the opener, and a command after `;`
+/// goes below the heredoc.
+fn clear_openers(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut lines = text.split('\n');
+    while let Some(line) = lines.next() {
+        let Some(opener) = OPENER.captures(line) else {
+            out.push(line.to_string());
+            continue;
+        };
+        let (next, tail) = match opener[5].strip_prefix(';') {
+            Some(next) => (next, ""),
+            None => ("", &opener[5]),
+        };
+        out.push(format!(
+            "{} {} {} {tail}",
+            &opener[1], &opener[4], &opener[2]
+        ));
+        for line in lines.by_ref() {
+            out.push(line.to_string());
+            if line.trim_start_matches('\t') == &opener[3] {
+                break;
+            }
+        }
+        if !next.trim().is_empty() {
+            out.push(next.to_string());
+        }
+    }
+    out.join("\n")
 }
 
 /// Nodes whose words are each a test operand, such as `$f` in `[[ -f $f ]]`.
@@ -99,6 +173,11 @@ struct Flattener<'s> {
     joins: Vec<usize>,
     commands: Vec<Command>,
     pipelines: usize,
+    /// The stage commands are in now, and how many there have been.
+    stage: usize,
+    stages: usize,
+    scopes: Vec<usize>,
+    scope_count: usize,
 }
 
 impl<'s> Flattener<'s> {
@@ -121,6 +200,8 @@ impl<'s> Flattener<'s> {
         let pipeline = pipeline.unwrap_or_else(|| self.pipeline());
         self.commands.push(Command {
             pipeline,
+            stage: self.stage,
+            scopes: self.scopes.clone(),
             host,
             ..Command::default()
         });
@@ -129,12 +210,20 @@ impl<'s> Flattener<'s> {
 
     fn push_word(&mut self, command: usize, node: Node, text: String, redirect: bool) {
         let line = self.line(node);
+        let partial = self.text(node).contains("$(") || self.text(node).contains('`');
         self.commands[command].words.push(Word {
             text,
             line,
             redirect,
             input: false,
+            partial,
         });
+    }
+
+    /// Moves on to the next part of a pipeline.
+    fn next_stage(&mut self) {
+        self.stages += 1;
+        self.stage = self.stages;
     }
 
     /// Flattens the commands under `node`. Commands get `pipeline` when they
@@ -144,38 +233,63 @@ impl<'s> Flattener<'s> {
         match node.kind() {
             "command" => Some(self.command(node, pipeline, host)),
             "redirected_statement" => {
-                let target = match node.child_by_field_name("body") {
-                    Some(body) => self.walk(body, pipeline, host),
-                    None => None,
-                };
+                let from = self.commands.len();
+                let body = node.child_by_field_name("body");
+                let target = body.and_then(|body| self.walk(body, pipeline, host));
+                let to = self.commands.len();
                 let target = target.unwrap_or_else(|| self.start(pipeline, host));
-                let mut cursor = node.walk();
-                for redirect in node.children_by_field_name("redirect", &mut cursor) {
+                // By kind: the grammar leaves a here-string after a loop out
+                // of the `redirect` field.
+                let redirects: Vec<Node> = named(node)
+                    .into_iter()
+                    .filter(|child| is_redirect(child.kind()))
+                    .collect();
+                // The grammar skips a bare `-` argument just before a redirect.
+                if let (Some(body), Some(first)) = (body, redirects.first()) {
+                    let skipped = self.source.get(body.end_byte()..first.start_byte());
+                    if skipped.is_some_and(|gap| gap.trim() == "-") {
+                        self.push_word(target, body, "-".to_string(), false);
+                    }
+                }
+                for redirect in redirects {
                     self.redirect(target, redirect, host);
+                }
+                let given = &self.commands[target];
+                let grouped =
+                    body.is_some_and(|b| !matches!(b.kind(), "command" | "pipeline" | "list"));
+                if grouped && (!given.heredocs.is_empty() || given.words.iter().any(|w| w.input)) {
+                    self.feed(from, to);
                 }
                 Some(target)
             }
+            // The first part keeps the stage of what is around the pipeline,
+            // so a command run just before it does not feed it.
             "pipeline" => {
-                let shared = pipeline.or_else(|| Some(self.pipeline()));
-                self.children(node, shared, host)
+                let shared = pipeline.unwrap_or_else(|| self.pipeline());
+                let outer = self.stage;
+                let mut last = None;
+                for (i, part) in named(node).into_iter().enumerate() {
+                    if i > 0 {
+                        self.next_stage();
+                    }
+                    last = self.part(part, shared, host);
+                }
+                self.stage = outer;
+                last
+            }
+            "subshell" => {
+                self.scoped(|flat| flat.children(node, pipeline, host));
+                None
+            }
+            // Its commands read whatever its caller is given.
+            "function_definition" => {
+                let from = self.commands.len();
+                self.children(node, pipeline, host);
+                self.feed(from, self.commands.len());
+                None
             }
             // A redirect after `a && b` or `a | b` applies to `b` alone.
-            // The grammar reads `a && b | c` as `(a && b) | c`, but bash pipes
-            // only `b` into `c`, so only the list's last command joins the
-            // pipeline.
-            "list" => match pipeline {
-                None => self.children(node, None, host),
-                Some(shared) => {
-                    let mut cursor = node.walk();
-                    let children: Vec<Node> = node.named_children(&mut cursor).collect();
-                    let mut last = None;
-                    for (i, child) in children.iter().enumerate() {
-                        let joins = i + 1 == children.len();
-                        last = self.walk(*child, joins.then_some(shared), host);
-                    }
-                    last
-                }
-            },
+            "list" => self.children(node, pipeline, host),
             // `x=$(...)` alone, or `export x=...`, as a command whose words
             // are the keyword and the assignments.
             "variable_assignment"
@@ -229,15 +343,8 @@ impl<'s> Flattener<'s> {
                 }
                 Some(command)
             }
-            // Kept as a command of its own so its text is still seen.
-            "comment" => {
-                let command = self.start(None, host);
-                let text = self.text(node).to_string();
-                self.push_word(command, node, text, false);
-                None
-            }
             "command_substitution" | "process_substitution" => {
-                self.children(node, None, host);
+                self.substitution(node, host);
                 None
             }
             // A word outside any command, such as a `case` value: only the
@@ -260,31 +367,64 @@ impl<'s> Flattener<'s> {
         pipeline: Option<usize>,
         host: Option<usize>,
     ) -> Option<usize> {
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
         let mut last = None;
-        for child in children {
+        for child in named(node) {
             last = self.walk(child, pipeline, host);
         }
         last
     }
 
+    /// Walks one part of `pipeline`. The grammar reads the `b | c && d` of
+    /// `a | b | c && d` as one part, but bash runs `d` after the pipeline, so
+    /// only a list's first command is in it.
+    fn part(&mut self, node: Node, pipeline: usize, host: Option<usize>) -> Option<usize> {
+        if node.kind() != "list" {
+            return self.walk(node, Some(pipeline), host);
+        }
+        let mut last = None;
+        for (i, child) in named(node).into_iter().enumerate() {
+            last = if i == 0 {
+                self.part(child, pipeline, host)
+            } else {
+                self.walk(child, None, host)
+            };
+        }
+        last
+    }
+
+    /// Runs `walk` inside a new subshell.
+    fn scoped<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> T {
+        self.scope_count += 1;
+        self.scopes.push(self.scope_count);
+        let walked = walk(self);
+        self.scopes.pop();
+        walked
+    }
+
+    /// Flattens the commands in a `$(...)`, `<(...)` or `>(...)`.
+    fn substitution(&mut self, node: Node, host: Option<usize>) {
+        let from = self.commands.len();
+        self.scoped(|flat| flat.children(node, None, host));
+        if self.text(node).starts_with(">(") {
+            self.feed(from, self.commands.len());
+        }
+    }
+
+    /// Marks a range of commands as given stdin.
+    fn feed(&mut self, from: usize, to: usize) {
+        for command in &mut self.commands[from..to] {
+            command.fed = true;
+        }
+    }
+
     fn command(&mut self, node: Node, pipeline: Option<usize>, host: Option<usize>) -> usize {
         let command = self.start(pipeline, host);
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
-        for child in children {
-            match child.kind() {
-                "file_redirect" | "herestring_redirect" | "heredoc_redirect" => {
-                    self.redirect(command, child, host);
-                }
-                "comment" => {
-                    self.walk(child, pipeline, host);
-                }
-                _ => {
-                    let text = self.cook(child, Some(command));
-                    self.push_word(command, child, text, false);
-                }
+        for child in named(node) {
+            if is_redirect(child.kind()) {
+                self.redirect(command, child, host);
+            } else {
+                let text = self.cook(child, Some(command));
+                self.push_word(command, child, text, false);
             }
         }
         command
@@ -292,9 +432,7 @@ impl<'s> Flattener<'s> {
 
     /// The named children of `node` as words of `command`.
     fn words(&mut self, command: usize, node: Node) {
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
-        for child in children {
+        for child in named(node) {
             let text = self.cook(child, Some(command));
             self.push_word(command, child, text, false);
         }
@@ -302,9 +440,7 @@ impl<'s> Flattener<'s> {
 
     /// The operands of a test, each a word of `command`.
     fn operands(&mut self, command: usize, node: Node) {
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
-        for child in children {
+        for child in named(node) {
             if EXPRESSIONS.contains(&child.kind()) {
                 self.operands(command, child);
             } else {
@@ -320,12 +456,10 @@ impl<'s> Flattener<'s> {
     fn redirect(&mut self, command: usize, node: Node, host: Option<usize>) {
         match node.kind() {
             "heredoc_redirect" => {
-                let mut cursor = node.walk();
-                let children: Vec<Node> = node.named_children(&mut cursor).collect();
                 let mut delimiter = "";
                 let mut body = None;
                 let mut end = node.end_byte();
-                for child in children {
+                for child in named(node) {
                     match child.kind() {
                         "heredoc_start" => delimiter = self.text(child),
                         // Bash runs the substitutions in an unquoted
@@ -338,17 +472,18 @@ impl<'s> Flattener<'s> {
                         "file_redirect" | "herestring_redirect" => {
                             self.redirect(command, child, host);
                         }
+                        // `| a`, whose first command reads this one's output.
+                        "pipeline" if self.text(child).starts_with('|') => {
+                            let shared = self.commands[command].pipeline;
+                            let outer = self.stage;
+                            self.next_stage();
+                            for part in named(child) {
+                                self.part(part, shared, host);
+                            }
+                            self.stage = outer;
+                        }
                         _ => {
-                            let piped = child.kind() == "pipeline"
-                                && child
-                                    .child(0)
-                                    .is_some_and(|p| matches!(p.kind(), "|" | "|&"));
-                            let shared = if piped {
-                                Some(self.commands[command].pipeline)
-                            } else {
-                                None
-                            };
-                            self.walk(child, shared, host);
+                            self.walk(child, None, host);
                         }
                     }
                 }
@@ -371,11 +506,10 @@ impl<'s> Flattener<'s> {
                         .children(&mut cursor)
                         .any(|t| !t.is_named() && matches!(t.kind(), "<" | "<&"));
                 let input = reads && descriptor.is_none_or(|d| d == "0");
-                let targets: Vec<Node> = node
-                    .named_children(&mut cursor)
-                    .filter(|c| c.kind() != "file_descriptor")
-                    .collect();
-                for target in targets {
+                for target in named(node) {
+                    if target.kind() == "file_descriptor" {
+                        continue;
+                    }
                     let text = self.cook(target, Some(command));
                     self.push_word(command, target, text, true);
                     if let Some(word) = self.commands[command].words.last_mut() {
@@ -393,7 +527,7 @@ impl<'s> Flattener<'s> {
         let text = self.text(node);
         match node.kind() {
             "command_substitution" | "process_substitution" => {
-                self.children(node, None, host);
+                self.substitution(node, host);
                 String::new()
             }
             "raw_string" => text
@@ -417,9 +551,7 @@ impl<'s> Flattener<'s> {
 
     /// Flattens the substitutions anywhere under `node`.
     fn substitutions(&mut self, node: Node, host: Option<usize>) {
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.named_children(&mut cursor).collect();
-        for child in children {
+        for child in named(node) {
             if matches!(
                 child.kind(),
                 "command_substitution" | "process_substitution"
@@ -460,6 +592,21 @@ fn line_start(source: &str, at: usize) -> usize {
     source[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
+/// The named children of `node`, less comments.
+fn named(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .collect()
+}
+
+fn is_redirect(kind: &str) -> bool {
+    matches!(
+        kind,
+        "file_redirect" | "herestring_redirect" | "heredoc_redirect"
+    )
+}
+
 /// Whether a node kind is a word, as a command's argument would be.
 fn is_word(kind: &str) -> bool {
     matches!(
@@ -476,6 +623,32 @@ fn is_word(kind: &str) -> bool {
             | "arithmetic_expansion"
             | "brace_expression"
     )
+}
+
+/// A program's name without its directory.
+pub fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// The variable a `VAR=value`, `VAR+=value` or `VAR[i]=value` word sets.
+pub fn assigned(word: &str) -> Option<&str> {
+    let (target, _) = word.split_once('=')?;
+    let target = target.strip_suffix('+').unwrap_or(target);
+    let name = target.split('[').next().unwrap_or(target);
+    let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    valid.then_some(name)
+}
+
+pub fn is_assignment(word: &str) -> bool {
+    assigned(word).is_some()
+}
+
+/// Removes the quoting and escapes a shell would, so `s''sh` reads as `ssh`.
+pub fn unquote(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect()
 }
 
 /// `text` with each backslash escape replaced by the character it escapes.
@@ -657,6 +830,71 @@ mod tests {
             ["for l in a b", "ssh $l"]
         );
         assert_eq!(shape("[[ -f $f ]] && x=$(ls)"), ["[[ -f $f", "x=", "ls"]);
+    }
+
+    #[test]
+    fn reads_what_follows_a_heredoc_opener() {
+        for text in [
+            "python3 - <<'EOF' 2>&1 | tail\nls\nEOF\necho",
+            "python3 - <<'EOF' | tail && echo\nls\nEOF",
+        ] {
+            let commands = lex(text).unwrap();
+            let named = |name: &str| commands.iter().find(|c| c.words[0].text == name).unwrap();
+            assert_eq!(named("python3").words[1].text, "-");
+            assert_eq!(named("python3").heredocs[0].body, "ls\n");
+            assert!(named("python3").feeds(named("tail")), "{text}");
+            assert!(!named("python3").feeds(named("echo")), "{text}");
+        }
+        assert_eq!(
+            shape("cat > f <<'EOF'; echo done\nx\nEOF\nls"),
+            ["cat >f", "echo done", "ls"]
+        );
+    }
+
+    #[test]
+    fn commands_run_in_turn_do_not_feed_each_other() {
+        let commands = lex("{ a; b; } | c").unwrap();
+        assert!(!commands[0].feeds(&commands[1]));
+        assert!(commands[0].feeds(&commands[2]));
+        assert!(commands[1].feeds(&commands[2]));
+
+        let commands = lex("{ a; b | c; } | d").unwrap();
+        assert!(!commands[0].feeds(&commands[1]));
+        assert!(commands[0].feeds(&commands[3]));
+        assert!(commands[1].feeds(&commands[2]));
+    }
+
+    #[test]
+    fn a_pipeline_ends_at_the_list_operator_after_it() {
+        let commands = lex("a | b | c && d").unwrap();
+        assert!(commands[0].feeds(&commands[1]));
+        assert!(commands[1].feeds(&commands[2]));
+        assert!(!commands[0].feeds(&commands[3]));
+        assert!(!commands[2].feeds(&commands[3]));
+    }
+
+    #[test]
+    fn leaves_out_comments() {
+        assert_eq!(shape("# see lib/rg \\\nls # ssh h"), ["ls"]);
+    }
+
+    #[test]
+    fn marks_commands_given_stdin_from_around_them() {
+        for text in [
+            "make 2> >(grep x)",
+            "{ head; grep x; } < f",
+            "f() { grep x; }",
+        ] {
+            let commands = lex(text).unwrap();
+            let grep = commands.iter().find(|c| c.words[0].text == "grep").unwrap();
+            assert!(grep.fed, "{text}");
+        }
+    }
+
+    #[test]
+    fn sees_a_substitution_in_a_loops_here_string() {
+        let text = "while read l; do echo $l; done <<< \"$(ssh h ls)\"";
+        assert!(shape(text).contains(&"ssh h ls".to_string()));
     }
 
     #[test]

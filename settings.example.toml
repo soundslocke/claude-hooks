@@ -8,8 +8,9 @@
 #          a program path by basename, as `./node_modules/.bin/gulp` does. One
 #          word such as `gulp` covers `npx gulp`, `npm exec gulp` and the rest.
 # instead: the deny reason, saying what to run instead.
-# within:  optional directory globs (`~/`, `*`, `**`) checked against the cwd
-#          and any `cd` target. Without it the rule applies everywhere.
+# within:  optional directory globs (`~/`, `*`, `**`) checked against the
+#          directory each command runs in, after any `cd` before it. Without
+#          it the rule applies everywhere.
 
 [[rule]]
 not = ["gulp"]

@@ -16,6 +16,7 @@ mod payload;
 mod query_budget;
 mod remote_access;
 mod scratch_usage;
+mod script;
 mod search_budget;
 mod shell;
 mod stale_shells;
