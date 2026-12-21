@@ -28,6 +28,9 @@ pub struct Word {
     pub line: usize,
     /// The target of a redirect or here-string, such as `out` in `> out`.
     pub redirect: bool,
+    /// A redirect target the command reads as stdin, such as `in` in
+    /// `< in`, or a here-string.
+    pub input: bool,
 }
 
 pub struct Heredoc {
@@ -130,6 +133,7 @@ impl<'s> Flattener<'s> {
             text,
             line,
             redirect,
+            input: false,
         });
     }
 
@@ -156,7 +160,22 @@ impl<'s> Flattener<'s> {
                 self.children(node, shared, host)
             }
             // A redirect after `a && b` or `a | b` applies to `b` alone.
-            "list" => self.children(node, pipeline, host),
+            // The grammar reads `a && b | c` as `(a && b) | c`, but bash pipes
+            // only `b` into `c`, so only the list's last command joins the
+            // pipeline.
+            "list" => match pipeline {
+                None => self.children(node, None, host),
+                Some(shared) => {
+                    let mut cursor = node.walk();
+                    let children: Vec<Node> = node.named_children(&mut cursor).collect();
+                    let mut last = None;
+                    for (i, child) in children.iter().enumerate() {
+                        let joins = i + 1 == children.len();
+                        last = self.walk(*child, joins.then_some(shared), host);
+                    }
+                    last
+                }
+            },
             // `x=$(...)` alone, or `export x=...`, as a command whose words
             // are the keyword and the assignments.
             "variable_assignment"
@@ -345,7 +364,13 @@ impl<'s> Flattener<'s> {
                     .push(Heredoc { body, expands });
             }
             _ => {
+                let descriptor = node.child_by_field_name("descriptor").map(|d| self.text(d));
                 let mut cursor = node.walk();
+                let reads = node.kind() == "herestring_redirect"
+                    || node
+                        .children(&mut cursor)
+                        .any(|t| !t.is_named() && matches!(t.kind(), "<" | "<&"));
+                let input = reads && descriptor.is_none_or(|d| d == "0");
                 let targets: Vec<Node> = node
                     .named_children(&mut cursor)
                     .filter(|c| c.kind() != "file_descriptor")
@@ -353,6 +378,9 @@ impl<'s> Flattener<'s> {
                 for target in targets {
                     let text = self.cook(target, Some(command));
                     self.push_word(command, target, text, true);
+                    if let Some(word) = self.commands[command].words.last_mut() {
+                        word.input = input;
+                    }
                 }
             }
         }
@@ -521,6 +549,24 @@ mod tests {
     }
 
     #[test]
+    fn marks_redirects_that_feed_stdin() {
+        let inputs = |text: &str| -> Vec<String> {
+            lex(text)
+                .unwrap()
+                .iter()
+                .flat_map(|c| &c.words)
+                .filter(|w| w.input)
+                .map(|w| w.text.clone())
+                .collect()
+        };
+        assert_eq!(inputs("rg x < a > b"), ["a"]);
+        assert_eq!(inputs("rg x 0< d"), ["d"]);
+        assert_eq!(inputs("rg x 3< c"), Vec::<String>::new());
+        assert_eq!(inputs("rg x <<< e"), ["e"]);
+        assert_eq!(inputs("rg x > out 2>&1"), Vec::<String>::new());
+    }
+
+    #[test]
     fn lexes_substitutions_as_commands_of_their_own() {
         let commands = lex(r#"rg x "$(ssh h ls)" `scp a b` <(rsync c d)"#).unwrap();
         let rg = commands
@@ -587,6 +633,17 @@ mod tests {
         assert_eq!(pipeline("a"), pipeline("c"));
         assert_ne!(pipeline("c"), pipeline("d"));
         assert_ne!(pipeline("d"), pipeline("e"));
+
+        let commands = lex("f && g | h").unwrap();
+        let pipeline = |name: &str| {
+            commands
+                .iter()
+                .find(|c| c.words.first().is_some_and(|w| w.text == name))
+                .unwrap()
+                .pipeline
+        };
+        assert_ne!(pipeline("f"), pipeline("g"));
+        assert_eq!(pipeline("g"), pipeline("h"));
     }
 
     #[test]
