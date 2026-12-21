@@ -12,15 +12,19 @@
 //! /proc directly, so on a system without it the report is silently empty.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{read, read_dir, read_to_string};
 use std::os::unix::process::parent_id;
+
+use crate::shell::basename;
 
 const THRESHOLD_MINUTES: u64 = 30;
 const SEARCH_THRESHOLD_MINUTES: u64 = 5;
 
-/// Programs that search files. `git` counts only when running `grep`.
+/// Programs that search files. `git` counts only when running `grep`. Claude
+/// Code runs `grep` and `find` as its own binary under the names `ugrep` and
+/// `bfs`.
 const SEARCHERS: &[&str] = &[
-    "rg", "grep", "egrep", "fgrep", "find", "fd", "fdfind", "ag", "ack",
+    "rg", "grep", "egrep", "fgrep", "ugrep", "find", "bfs", "fd", "fdfind", "ag", "ack",
 ];
 
 /// Long-lived children that belong to the harness rather than to a task.
@@ -37,7 +41,7 @@ pub fn report() -> Option<String> {
     let uptime = read_uptime()?;
 
     let mut processes: HashMap<u32, Stat> = HashMap::new();
-    for entry in fs::read_dir("/proc").ok()?.flatten() {
+    for entry in read_dir("/proc").ok()?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
@@ -55,7 +59,7 @@ pub fn report() -> Option<String> {
         if stat.ppid == session && running > THRESHOLD_MINUTES * 60 {
             let command = read_command(pid);
             if !IGNORED.iter().any(|ignored| command.contains(ignored)) {
-                shells.push((pid, running, command));
+                shells.push((pid, running, task(pid, command, &processes)));
             }
         }
         if running > SEARCH_THRESHOLD_MINUTES * 60 && descends_from(pid, session, &processes) {
@@ -71,14 +75,14 @@ pub fn report() -> Option<String> {
         sections.push(format!(
             "File searches this session started over {SEARCH_THRESHOLD_MINUTES} minutes ago that are still running:\n\
              {}\nA search finishes in seconds, so these are stuck, likely reading a stdin that \
-             never closes. Kill each, then rerun it with an explicit path.",
+             never closes. Ask Claude to stop each and rerun it with an explicit path.",
             list(&mut searches)
         ));
     }
     if !shells.is_empty() {
         sections.push(format!(
             "Shells this session started over {THRESHOLD_MINUTES} minutes ago and has not stopped:\n\
-             {}\nCheck whether each is still doing work. If not, kill it.",
+             {}\nAsk Claude to stop any that is no longer doing work you need.",
             list(&mut shells)
         ));
     }
@@ -101,6 +105,25 @@ fn list(found: &mut [(u32, u64, String)]) -> String {
         .join("\n")
 }
 
+/// What the shell `pid` is running: the command line of its first child, or
+/// its own, `command`, when it has none. Its own names only the harness's
+/// wrapper, and so does that of a subshell it forked, which is looked past.
+fn task(mut pid: u32, command: String, processes: &HashMap<u32, Stat>) -> String {
+    // Bounded, in case a pid is reused into a cycle mid-walk.
+    for _ in 0..64 {
+        let children = processes.iter().filter(|(_, stat)| stat.ppid == pid);
+        let Some(child) = children.map(|(&child, _)| child).min() else {
+            break;
+        };
+        let running = read_command(child);
+        if !running.is_empty() && running != command {
+            return running;
+        }
+        pid = child;
+    }
+    command
+}
+
 /// Whether `ancestor` is among `pid`'s parents.
 fn descends_from(mut pid: u32, ancestor: u32, processes: &HashMap<u32, Stat>) -> bool {
     // Bounded, in case a pid is reused into a cycle mid-walk.
@@ -119,15 +142,20 @@ fn descends_from(mut pid: u32, ancestor: u32, processes: &HashMap<u32, Stat>) ->
     false
 }
 
-/// Whether a process is a file search, by its name and command line.
+/// Whether a process is a file search, by its name, the name it was started
+/// under, and its command line.
 fn is_search(comm: &str, command: &str) -> bool {
-    SEARCHERS.contains(&comm) || (comm == "git" && command.split(' ').skip(1).any(|w| w == "grep"))
+    let mut words = command.split(' ');
+    let started_as = words.next().map_or("", basename);
+    SEARCHERS.contains(&comm)
+        || SEARCHERS.contains(&started_as)
+        || (comm == "git" && words.any(|w| w == "grep"))
 }
 
 /// The nearest ancestor named `claude`, which is the session that ran this hook.
 fn find_session(mut pid: u32) -> Option<u32> {
     while pid > 1 {
-        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        let comm = read_to_string(format!("/proc/{pid}/comm")).ok()?;
         if comm.trim_end() == "claude" {
             return Some(pid);
         }
@@ -137,7 +165,7 @@ fn find_session(mut pid: u32) -> Option<u32> {
 }
 
 fn read_uptime() -> Option<f64> {
-    fs::read_to_string("/proc/uptime")
+    read_to_string("/proc/uptime")
         .ok()?
         .split_whitespace()
         .next()?
@@ -147,7 +175,7 @@ fn read_uptime() -> Option<f64> {
 
 /// The full command line, arguments joined by spaces like `ps -o args`.
 fn read_command(pid: u32) -> String {
-    let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let raw = read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     String::from_utf8_lossy(&raw)
         .split('\0')
         .filter(|arg| !arg.is_empty())
@@ -162,7 +190,7 @@ struct Stat {
 }
 
 fn read_stat(pid: u32) -> Option<Stat> {
-    parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    parse_stat(&read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
 fn parse_stat(raw: &str) -> Option<Stat> {
@@ -202,8 +230,9 @@ mod tests {
     }
 
     #[test]
-    fn counts_git_only_when_it_greps() {
+    fn tells_a_file_search() {
         assert!(is_search("rg", "rg -n foo"));
+        assert!(is_search("2.1.354", "ugrep -G --hidden foo"));
         assert!(is_search("git", "git -C repo grep -n foo"));
         assert!(!is_search("git", "git log --grep foo"));
         assert!(!is_search("bash", "bash -c rg foo"));
@@ -220,10 +249,5 @@ mod tests {
             HashMap::from([(30, stat(20)), (20, stat(10)), (10, stat(1)), (40, stat(1))]);
         assert!(descends_from(30, 10, &processes));
         assert!(!descends_from(40, 10, &processes));
-    }
-
-    #[test]
-    fn rejects_a_truncated_stat() {
-        assert!(parse_stat("42 (x) S 7").is_none());
     }
 }

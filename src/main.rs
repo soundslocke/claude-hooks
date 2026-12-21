@@ -1,8 +1,8 @@
 //! Claude Code hooks. Reads the payload on stdin. On PreToolUse it runs the
 //! guards that apply to the tool and prints a deny decision when one objects,
 //! or else an ask decision when a confirm guard wants the user's consent.
-//! On Stop it reports shells the session has left running and a session
-//! directory holding gigabytes of RAM-backed /tmp.
+//! On Stop it tells the user about shells the session has left running and a
+//! scratchpad holding gigabytes of RAM-backed /tmp.
 
 mod branch_upstream;
 mod bulk_output;
@@ -23,35 +23,54 @@ mod stale_shells;
 mod stale_vendor;
 mod waiter_loop;
 
-use std::io::Read;
+use std::env::args;
+use std::io::{stdin, Read};
 
+use serde_json::json;
+
+use branch_upstream::check as branch_upstream_check;
+use bulk_output::check as bulk_output_check;
+use command_rules::check as command_rules_check;
+use commit_msg::check as commit_msg_check;
+use emdash::check as emdash_check;
+use memory_headroom::check as memory_headroom_check;
+use memory_write::{check as memory_write_check, check_bash as memory_write_check_bash};
 use payload::Payload;
+use query_budget::{check as query_budget_check, check_mcp_query};
+use remote_access::check as remote_access_check;
+use scratch_usage::report as scratch_usage_report;
+use search_budget::check as search_budget_check;
+use stale_shells::report as stale_shells_report;
+use stale_vendor::check as stale_vendor_check;
+use waiter_loop::check as waiter_loop_check;
 
 type Guard = fn(&Payload) -> Option<String>;
+/// Guards, each with the name that selects it.
+type NamedGuardList = &'static [(&'static str, Guard)];
 
-const BASH_GUARDS: &[(&str, Guard)] = &[
-    ("commit-msg", commit_msg::check),
-    ("branch-upstream", branch_upstream::check),
-    ("waiter-loop", waiter_loop::check),
-    ("query-budget", query_budget::check),
-    ("search-budget", search_budget::check),
-    ("stale-vendor", stale_vendor::check),
-    ("bulk-output", bulk_output::check),
-    ("memory-headroom", memory_headroom::check),
-    ("memory-write", memory_write::check_bash),
-    ("command-rules", command_rules::check),
+const BASH_GUARDS: NamedGuardList = &[
+    ("commit-msg", commit_msg_check),
+    ("branch-upstream", branch_upstream_check),
+    ("waiter-loop", waiter_loop_check),
+    ("query-budget", query_budget_check),
+    ("search-budget", search_budget_check),
+    ("stale-vendor", stale_vendor_check),
+    ("bulk-output", bulk_output_check),
+    ("memory-headroom", memory_headroom_check),
+    ("memory-write", memory_write_check_bash),
+    ("command-rules", command_rules_check),
 ];
 /// Guards that ask the user to confirm instead of denying outright.
-const BASH_CONFIRM_GUARDS: &[(&str, Guard)] = &[("remote-access", remote_access::check)];
-const EDIT_GUARDS: &[(&str, Guard)] = &[
-    ("emdash", emdash::check),
-    ("memory-write", memory_write::check),
+const BASH_CONFIRM_GUARDS: NamedGuardList = &[("remote-access", remote_access_check)];
+const EDIT_GUARDS: NamedGuardList = &[
+    ("emdash", emdash_check),
+    ("memory-write", memory_write_check),
 ];
-const MCP_QUERY_GUARDS: &[(&str, Guard)] = &[("query-budget", query_budget::check_mcp_query)];
+const MCP_QUERY_GUARDS: NamedGuardList = &[("query-budget", check_mcp_query)];
 
 fn main() {
     let mut raw = String::new();
-    if std::io::stdin().read_to_string(&mut raw).is_err() {
+    if stdin().read_to_string(&mut raw).is_err() {
         return;
     }
     let Some(payload) = Payload::parse(&raw) else {
@@ -59,28 +78,27 @@ fn main() {
     };
 
     if payload.hook_event_name == "Stop" {
-        let reports: Vec<String> = [
-            stale_shells::report(),
-            scratch_usage::report(&payload.session_id),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let reports: Vec<String> = [stale_shells_report(), scratch_usage_report(&payload)]
+            .into_iter()
+            .flatten()
+            .collect();
+        // Plain text printed on Stop reaches nobody. `systemMessage` is shown
+        // to the user and lets the turn end.
         if !reports.is_empty() {
-            println!("{}", reports.join("\n\n"));
+            println!("{}", json!({ "systemMessage": reports.join("\n\n") }));
         }
         return;
     }
 
-    let (guards, confirm_guards): (&[(&str, Guard)], &[(&str, Guard)]) =
+    let (guards, confirm_guards): (NamedGuardList, NamedGuardList) =
         match payload.tool_name.as_str() {
             "Bash" | "Monitor" => (BASH_GUARDS, BASH_CONFIRM_GUARDS),
             "Write" | "Edit" | "MultiEdit" => (EDIT_GUARDS, &[]),
             "mcp__laravel-boost__database-query" => (MCP_QUERY_GUARDS, &[]),
             _ => return,
         };
-    let only = std::env::args().nth(1);
-    let run = |guards: &[(&str, Guard)]| -> Vec<String> {
+    let only = args().nth(1);
+    let run = |guards: NamedGuardList| -> Vec<String> {
         guards
             .iter()
             .filter(|(name, _)| only.as_deref().is_none_or(|o| o == *name))
@@ -100,7 +118,7 @@ fn main() {
         return;
     }
 
-    let out = serde_json::json!({
+    let out = json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": decision,
