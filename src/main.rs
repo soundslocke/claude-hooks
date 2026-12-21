@@ -16,6 +16,7 @@ mod payload;
 mod query_budget;
 mod remote_access;
 mod scratch_usage;
+mod search_budget;
 mod shell;
 mod stale_shells;
 mod stale_vendor;
@@ -32,6 +33,7 @@ const BASH_GUARDS: &[(&str, Guard)] = &[
     ("branch-upstream", branch_upstream::check),
     ("waiter-loop", waiter_loop::check),
     ("query-budget", query_budget::check),
+    ("search-budget", search_budget::check),
     ("stale-vendor", stale_vendor::check),
     ("bulk-output", bulk_output::check),
     ("memory-headroom", memory_headroom::check),
