@@ -4,7 +4,7 @@
 //! it on every call. On a system without it every figure is absent and the
 //! guards stay silent.
 
-use std::fs;
+use std::fs::read_to_string;
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -17,7 +17,7 @@ pub struct MemInfo {
 
 impl MemInfo {
     pub fn read() -> Option<MemInfo> {
-        MemInfo::parse(&fs::read_to_string("/proc/meminfo").ok()?)
+        MemInfo::parse(&read_to_string("/proc/meminfo").ok()?)
     }
 
     pub fn parse(raw: &str) -> Option<MemInfo> {

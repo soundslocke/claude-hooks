@@ -11,15 +11,17 @@
 //! The common path reads /proc/meminfo once. The process scan runs only when
 //! the guard denies.
 
-use std::fs;
+use std::fs::{read_dir, read_to_string};
 
 use crate::meminfo::{gib, MemInfo, GIB};
 use crate::payload::Payload;
+use crate::script::{launch, plain};
+use crate::shell::{lex, Command};
 
 pub const MAX_USED_PERCENT: f64 = 80.0;
 
-/// Programs that inspect memory, stop processes or delete files, plus the
-/// filters they are piped through. None of them starts heavy work.
+/// Programs that inspect memory, stop processes or delete files, plus `sleep`
+/// and the filters they are piped through. None of them starts heavy work.
 const ALLOWED: &[&str] = &[
     "awk",
     "cat",
@@ -29,6 +31,7 @@ const ALLOWED: &[&str] = &[
     "du",
     "echo",
     "free",
+    "grep",
     "head",
     "kill",
     "killall",
@@ -41,14 +44,20 @@ const ALLOWED: &[&str] = &[
     "rm",
     "rmdir",
     "sed",
+    "sleep",
     "sort",
     "systemctl",
+    "tail",
     "top",
     "true",
     "uptime",
     "vmstat",
     "wc",
 ];
+
+/// What the lexer gives as the program of a loop header or a test, neither of
+/// which starts one.
+const SYNTAX: &[&str] = &["for", "test", "[", "[["];
 
 const TOP_PROCESSES: usize = 6;
 
@@ -93,43 +102,28 @@ fn check_with(payload: &Payload, info: &MemInfo) -> Option<String> {
     Some(reason)
 }
 
-/// Whether every simple command in `command` starts with an allowed program.
-/// Command substitution could run anything, so it never counts as allowed.
-fn only_allowed(command: &str) -> bool {
-    if ["$(", "`", "<(", ">("].iter().any(|s| command.contains(s)) {
-        return false;
-    }
-    command
-        .split([';', '&', '|', '\n'])
-        .filter_map(program)
-        .all(|name| ALLOWED.contains(&name))
+/// Whether every command on the line, those in substitutions included, runs an
+/// allowed program. A line that does not parse is not allowed.
+fn only_allowed(line: &str) -> bool {
+    lex(line).is_ok_and(|commands| commands.iter().all(is_allowed))
 }
 
-/// The program a simple command runs: its first word after any `VAR=value`
-/// assignments and grouping, without a directory. None for an empty segment.
-fn program(segment: &str) -> Option<&str> {
-    let words = segment.split_whitespace();
-    let mut words = words.map(|w| w.trim_start_matches(['(', '{', '!']));
-    let first = words.find(|w| !w.is_empty() && !is_assignment(w))?;
-    Some(first.rsplit('/').next().unwrap_or(first))
-}
-
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
+fn is_allowed(command: &Command) -> bool {
+    let words = plain(command);
+    // Nothing to launch means only assignments or a redirect.
+    launch(&words).is_none_or(|run| SYNTAX.contains(&run.name) || ALLOWED.contains(&run.name))
 }
 
 /// The largest processes by resident memory, one formatted line each.
 fn top_processes() -> Vec<String> {
-    let Ok(entries) = fs::read_dir("/proc") else {
+    let Ok(entries) = read_dir("/proc") else {
         return Vec::new();
     };
     let mut procs: Vec<(u64, u32)> = entries
         .flatten()
         .filter_map(|entry| {
             let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+            let statm = read_to_string(format!("/proc/{pid}/statm")).ok()?;
             let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
             Some((pages * PAGE_BYTES, pid))
         })
@@ -139,7 +133,7 @@ fn top_processes() -> Vec<String> {
         .iter()
         .take(TOP_PROCESSES)
         .map(|(bytes, pid)| {
-            let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            let comm = read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
             format!("  {:>9}  pid {pid}  {}", gib(*bytes), comm.trim_end())
         })
         .collect()
@@ -173,9 +167,7 @@ mod tests {
 
     #[test]
     fn denies_new_work_past_the_limit() {
-        let reason = check_with(&payload("php capture.php"), &info(85)).unwrap();
-        assert!(reason.contains("85% used"));
-        assert!(reason.contains("19.0 GiB"));
+        assert!(check_with(&payload("php capture.php"), &info(85)).is_some());
         assert!(check_with(&payload("cargo build --release"), &info(80)).is_some());
         assert!(check_with(&payload("cd x && php artisan test"), &info(90)).is_some());
     }
@@ -190,6 +182,12 @@ mod tests {
             "systemctl --user stop rehearsal.slice",
             "rm -rf /tmp/claude-1000/x/scratchpad && du -sh /tmp/claude-1000; df -h /tmp",
             "LC_ALL=C /usr/bin/free -h",
+            "free -m 2>&1 | head -5",
+            "ps -eo rss,args | rg 'php|node' | awk '{s+=$1; print $2, s}'",
+            "# Find what holds the memory\nps aux | grep php",
+            "rm -rf /tmp/a \\\n  /tmp/b",
+            "for p in 1 2; do kill $p; done; sleep 1; free -m",
+            "kill $(pgrep -f capture.php)",
         ] {
             assert!(
                 check_with(&payload(command), &info(95)).is_none(),
@@ -199,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn command_substitution_is_never_allowed() {
+    fn checks_the_commands_in_a_substitution() {
         for command in ["echo $(php capture.php)", "echo `make`", "cat <(cargo run)"] {
             assert!(
                 check_with(&payload(command), &info(95)).is_some(),

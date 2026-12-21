@@ -10,21 +10,39 @@
 //! nor reports more than "No memory saved." in its reply.
 //!
 //! Write, Edit and MultiEdit are checked by path. A Bash or Monitor command
-//! counts when it names a memory directory and carries something that can
-//! write: a redirect, `tee`, an in-place edit, a file move or removal, or an
-//! interpreter. Reading memory with `cat` or `rg` stays allowed.
+//! counts when it redirects output to a memory path, or hands one to a program
+//! that can write: `tee`, an in-place edit, a file move or removal, or an
+//! interpreter. A variable given a memory path on the line counts as one, and
+//! so does a relative path after a `cd` into memory. Reading memory stays
+//! allowed, whatever else the line writes. A line the lexer cannot follow
+//! counts when anything on it could write.
 
-use std::fs;
+use std::fs::read_to_string;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{from_str, Value};
 
 use crate::payload::Payload;
+use crate::script::{launch, locate, plain, scripts, Script};
+use crate::shell::{basename, is_assignment};
+
+/// Programs that write to the paths they are given.
+const WRITERS: &[&str] = &[
+    "tee", "rm", "mv", "cp", "touch", "truncate", "ln", "install", "dd",
+];
+/// Programs whose arguments and heredocs are code that could write.
+const INTERPRETERS: &[&str] = &["python", "perl", "ruby", "node", "php"];
+/// `xargs` options that take the next word as their value.
+const XARGS_VALUES: &[&str] = &["-I", "-n", "-P", "-L", "-d", "-s", "-a", "-E"];
+/// `find` and `fd` options that run the words after them on each path.
+const EXEC_OPTIONS: &[&str] = &["-exec", "-execdir", "-x", "-X", "--exec", "--exec-batch"];
 
 static MEMORY_PATH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\.claude/projects/[^/\s'\x22]+/memory(?:/|\b)").unwrap());
 
+/// Anything that could write, for a line that does not parse.
 static WRITE_HINT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)
@@ -56,18 +74,160 @@ pub fn check(payload: &Payload) -> Option<String> {
 }
 
 pub fn check_bash(payload: &Payload) -> Option<String> {
-    if !MEMORY_PATH.is_match(&payload.command) {
-        return None;
-    }
-    let command = HARMLESS_REDIRECT.replace_all(&payload.command, "");
-    if !WRITE_HINT.is_match(&command) {
+    if !MEMORY_PATH.is_match(&payload.command) || !writes_memory(&payload.command, &payload.cwd) {
         return None;
     }
     refuse_unless_asked(payload)
 }
 
+/// Whether a line that names a memory directory writes to one.
+fn writes_memory(line: &str, cwd: &str) -> bool {
+    let Ok(found) = scripts(line, cwd) else {
+        return WRITE_HINT.is_match(&HARMLESS_REDIRECT.replace_all(line, ""));
+    };
+    let mut vars: Vec<String> = Vec::new();
+    for script in &found {
+        for i in 0..script.commands.len() {
+            let given = memory_vars(script, i, &vars);
+            vars.extend(given);
+            if writes(script, i, &vars) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The variables command `i` gives a memory path: by assignment, as a loop's
+/// variable, or by `read`. `vars` holds those given one before it.
+fn memory_vars(script: &Script, i: usize, vars: &[String]) -> Vec<String> {
+    let words = plain(&script.commands[i]);
+    let named = |word: &str| names_memory(word, &script.dirs[i], vars);
+    let from_output = substituted(script, i, vars);
+    let mut given: Vec<String> = words
+        .iter()
+        .filter(|w| is_assignment(w))
+        .filter_map(|w| w.split_once('='))
+        .filter(|(_, value)| from_output || named(value))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let Some(run) = launch(&words) else {
+        return given;
+    };
+    if run.name == "for" {
+        // Its arguments are the variable, `in`, then the list.
+        if from_output || run.args.iter().skip(2).any(|v| named(v)) {
+            given.extend(run.args.first().map(|v| v.to_string()));
+        }
+    } else if run.name == "read" && piped(script, i, vars) {
+        given.extend(run.args.iter().map(|v| v.to_string()));
+    }
+    given
+}
+
+/// Whether command `i` writes to a memory path, by a redirect or by the
+/// program it runs.
+fn writes(script: &Script, i: usize, vars: &[String]) -> bool {
+    let command = &script.commands[i];
+    let named = |text: &str| names_memory(text, &script.dirs[i], vars);
+    if command
+        .words
+        .iter()
+        .any(|w| w.redirect && !w.input && named(&w.text))
+    {
+        return true;
+    }
+    let words = plain(command);
+    launch(&words).is_some_and(|run| {
+        can_write(run.name, run.args)
+            && (holds_path(script, i, vars)
+                || (run.name == "xargs" && piped(script, i, vars))
+                || (is_interpreter(run.name) && command.heredocs.iter().any(|h| named(&h.body))))
+    })
+}
+
+/// Whether command `i` is given a memory path, in its arguments or by a
+/// command substituted into them.
+fn holds_path(script: &Script, i: usize, vars: &[String]) -> bool {
+    let words = plain(&script.commands[i]);
+    let named = |word: &str| names_memory(word, &script.dirs[i], vars);
+    launch(&words).is_some_and(|run| run.args.iter().any(|a| named(a)))
+        || substituted(script, i, vars)
+}
+
+/// Whether a command substituted into command `i` is given a memory path.
+fn substituted(script: &Script, i: usize, vars: &[String]) -> bool {
+    (0..script.commands.len())
+        .any(|j| script.commands[j].host == Some(i) && holds_path(script, j, vars))
+}
+
+/// Whether a command that could feed command `i` its stdin is given a memory
+/// path.
+fn piped(script: &Script, i: usize, vars: &[String]) -> bool {
+    let command = &script.commands[i];
+    (0..script.commands.len())
+        .any(|j| (command.fed || script.commands[j].feeds(command)) && holds_path(script, j, vars))
+}
+
+/// Whether running `name` with `args` can write to the paths it is given.
+fn can_write(name: &str, args: &[&str]) -> bool {
+    // Where the program that `xargs`, `find` or `fd` runs on each path stands.
+    let at = match name {
+        "xargs" => (0..args.len()).find(|&i| {
+            !args[i].starts_with('-') && (i == 0 || !XARGS_VALUES.contains(&args[i - 1]))
+        }),
+        "find" | "fd" => args
+            .iter()
+            .position(|a| EXEC_OPTIONS.contains(a))
+            .map(|i| i + 1),
+        "sed" => return args.iter().any(|a| edits_in_place(a)),
+        _ => return WRITERS.contains(&name) || is_interpreter(name),
+    };
+    at.and_then(|at| args.get(at..)?.split_first())
+        .is_some_and(|(program, rest)| can_write(basename(program), rest))
+}
+
+/// Whether `name` is an interpreter, with or without a version as in
+/// `python3`.
+fn is_interpreter(name: &str) -> bool {
+    INTERPRETERS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether a `sed` argument edits files in place: `-i`, `-i.bak`, a cluster
+/// such as `-Ei`, or `--in-place`.
+fn edits_in_place(arg: &str) -> bool {
+    arg.starts_with("--in-place")
+        || arg.strip_prefix('-').is_some_and(|flags| {
+            flags
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .any(|c| c == 'i')
+        })
+}
+
+/// Whether `text` holds a memory path or a variable given one, or is a path
+/// that leads into memory from `dir`.
+fn names_memory(text: &str, dir: &Path, vars: &[String]) -> bool {
+    let holds = |text: &str| MEMORY_PATH.is_match(text) || vars.iter().any(|v| expands(text, v));
+    // An option, a descriptor as in `2>&1`, and an empty word are no paths.
+    let path = !text.starts_with('-') && !text.chars().all(|c| c.is_ascii_digit());
+    holds(text) || (path && holds(&locate(text, dir).to_string_lossy()))
+}
+
+/// Whether `text` expands the variable `name`.
+fn expands(text: &str, name: &str) -> bool {
+    text.split('$').skip(1).any(|rest| {
+        rest.strip_prefix('{')
+            .unwrap_or(rest)
+            .strip_prefix(name)
+            .is_some_and(|after| {
+                !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+    })
+}
+
 fn refuse_unless_asked(payload: &Payload) -> Option<String> {
-    let transcript = fs::read_to_string(&payload.transcript_path).unwrap_or_default();
+    let transcript = read_to_string(&payload.transcript_path).unwrap_or_default();
     if latest_human_text(&transcript).is_some_and(|text| asks_to_remember(&text)) {
         return None;
     }
@@ -80,17 +240,20 @@ fn refuse_unless_asked(payload: &Payload) -> Option<String> {
 }
 
 /// The text of the last message the user typed, whether it started a turn or
-/// arrived mid-turn. Tool results, subagent hand-backs, task notifications and
-/// injected context are skipped.
+/// arrived mid-turn. Tool results, subagent hand-backs, task notifications,
+/// compaction summaries and injected context are skipped.
 fn latest_human_text(transcript: &str) -> Option<String> {
     transcript.lines().rev().find_map(|line| {
         if !line.contains("\"user\"") && !line.contains("queued_command") {
             return None;
         }
-        let row: Value = serde_json::from_str(line).ok()?;
+        let row: Value = from_str(line).ok()?;
+        let flagged = |key: &str| row.get(key) == Some(&Value::Bool(true));
         match row.get("type")?.as_str()? {
             "user"
-                if is_human(row.get("origin")) && row.get("isMeta") != Some(&Value::Bool(true)) =>
+                if is_human(row.get("origin"))
+                    && !flagged("isMeta")
+                    && !flagged("isCompactSummary") =>
             {
                 message_text(row.get("message")?.get("content")?)
             }
@@ -140,24 +303,30 @@ fn asks_to_remember(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const MEMORY_FILE: &str = "/home/u/.claude/projects/-home-u-code-app/memory/feedback_x.md";
 
     fn human(text: &str) -> String {
-        serde_json::json!({"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": text}}).to_string()
+        json!({"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": text}}).to_string()
     }
 
     fn queued(text: &str) -> String {
-        serde_json::json!({"type": "attachment", "attachment": {"type": "queued_command", "prompt": text, "origin": {"kind": "human"}}}).to_string()
+        json!({"type": "attachment", "attachment": {"type": "queued_command", "prompt": text, "origin": {"kind": "human"}}}).to_string()
     }
 
     fn tool_result() -> String {
-        serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "remember this"}]}}).to_string()
+        json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "remember this"}]}}).to_string()
     }
 
     fn peer(text: &str) -> String {
-        serde_json::json!({"type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": text}}).to_string()
+        json!({"type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": text}}).to_string()
+    }
+
+    fn summary(text: &str) -> String {
+        json!({"type": "user", "isCompactSummary": true, "message": {"role": "user", "content": text}}).to_string()
     }
 
     #[test]
@@ -176,6 +345,7 @@ mod tests {
             tool_result(),
             human("now fix the bug"),
             peer("I remember"),
+            summary("The memory guard was reviewed"),
         ]
         .join("\n");
         assert_eq!(
@@ -212,19 +382,33 @@ mod tests {
 
     #[test]
     fn spots_bash_writes_to_memory() {
-        let writes = |command: &str| {
-            let command = HARMLESS_REDIRECT.replace_all(command, "");
-            MEMORY_PATH.is_match(&command) && WRITE_HINT.is_match(&command)
-        };
-        assert!(writes(&format!("echo '- x' >> {MEMORY_FILE}")));
-        assert!(writes(&format!("sed -i '/x/d' {MEMORY_FILE}")));
-        assert!(writes(&format!("rm {MEMORY_FILE}")));
-        assert!(writes(&format!(
-            "python3 - <<'EOF'\nopen('{MEMORY_FILE}','w')\nEOF"
-        )));
-        assert!(!writes(&format!("cat {MEMORY_FILE}")));
-        assert!(!writes(&format!("ls {MEMORY_FILE} 2>/dev/null")));
-        assert!(!writes("echo hi > /tmp/x"));
+        let dir = "/home/u/.claude/projects/-home-u-code-php-app/memory";
+        for line in [
+            format!("echo '- x' >> {MEMORY_FILE}"),
+            format!("sed -i '/x/d' {MEMORY_FILE}"),
+            format!("rm {MEMORY_FILE}"),
+            format!("python3 - <<'EOF'\nopen('{MEMORY_FILE}','w')\nEOF"),
+            format!("M={dir}; echo x > \"$M/a.md\""),
+            format!("for f in {dir}/*.md; do sed -i 's/a/b/' \"$f\"; done"),
+            format!("cd {dir} && echo x > a.md"),
+            format!("rg -l x {dir} | xargs sed -i 's/a/b/'"),
+            format!("rg -l x {dir} | while read -r f; do rm \"$f\"; done"),
+            format!("find {dir} -name '*.md' -exec rm {{}} \\;"),
+        ] {
+            assert!(writes_memory(&line, "/w"), "{line}");
+        }
+        for line in [
+            format!("cat {MEMORY_FILE}"),
+            format!("ls {MEMORY_FILE} 2>/dev/null"),
+            format!("rg -n php {dir}"),
+            format!("cat {dir}/MEMORY.md; php artisan about"),
+            format!("echo plan > /tmp/plan.md; rg -l x {dir}"),
+            format!("S=/tmp/s; cat > $S/plan.md <<'E'\nplan\nE\nrg -l x {dir}"),
+            format!("cd {dir} && rg -n x . 2>&1 | head"),
+            "echo hi > /tmp/x".to_string(),
+        ] {
+            assert!(!writes_memory(&line, "/w"), "{line}");
+        }
     }
 
     #[test]
