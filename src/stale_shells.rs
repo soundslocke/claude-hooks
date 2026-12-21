@@ -5,13 +5,23 @@
 //! session. A backgrounded shell that outlives its purpose is invisible unless
 //! something looks for it, so this looks every time a turn ends.
 //!
-//! Advisory only: it reports and never blocks. The threshold is deliberately
-//! high so a legitimate long job does not nag. Reads /proc directly, so on a
-//! system without it the report is silently empty.
+//! Advisory only: it reports and never blocks. The shell threshold is
+//! deliberately high so a legitimate long job does not nag. A file search is
+//! different: it finishes in seconds or is stuck, as a whole-repo `rg` waiting
+//! on stdin was for six minutes, so one gets a far shorter threshold. Reads
+//! /proc directly, so on a system without it the report is silently empty.
 
+use std::collections::HashMap;
 use std::fs;
+use std::os::unix::process::parent_id;
 
 const THRESHOLD_MINUTES: u64 = 30;
+const SEARCH_THRESHOLD_MINUTES: u64 = 5;
+
+/// Programs that search files. `git` counts only when running `grep`.
+const SEARCHERS: &[&str] = &[
+    "rg", "grep", "egrep", "fgrep", "find", "fd", "fdfind", "ag", "ack",
+];
 
 /// Long-lived children that belong to the harness rather than to a task.
 const IGNORED: &[&str] = &["boost:mcp", "laravel-lsp", "mcp-server", "context7"];
@@ -23,44 +33,95 @@ const TICKS_PER_SECOND: f64 = 100.0;
 const MAX_COMMAND_CHARS: usize = 160;
 
 pub fn report() -> Option<String> {
-    let session = find_session(std::os::unix::process::parent_id())?;
+    let session = find_session(parent_id())?;
     let uptime = read_uptime()?;
 
-    let mut stale: Vec<(u32, u64, String)> = Vec::new();
+    let mut processes: HashMap<u32, Stat> = HashMap::new();
     for entry in fs::read_dir("/proc").ok()?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        let Some(stat) = read_stat(pid) else {
-            continue;
-        };
-        let elapsed = (uptime - stat.start_ticks as f64 / TICKS_PER_SECOND).max(0.0) as u64;
-        if stat.ppid != session || elapsed <= THRESHOLD_MINUTES * 60 {
-            continue;
+        if let Some(stat) = read_stat(pid) {
+            processes.insert(pid, stat);
         }
-        let command = read_command(pid);
-        if IGNORED.iter().any(|ignored| command.contains(ignored)) {
-            continue;
-        }
-        stale.push((pid, elapsed, command));
     }
-    if stale.is_empty() {
+    let elapsed =
+        |stat: &Stat| (uptime - stat.start_ticks as f64 / TICKS_PER_SECOND).max(0.0) as u64;
+
+    let mut shells: Vec<(u32, u64, String)> = Vec::new();
+    let mut searches: Vec<(u32, u64, String)> = Vec::new();
+    for (&pid, stat) in &processes {
+        let running = elapsed(stat);
+        if stat.ppid == session && running > THRESHOLD_MINUTES * 60 {
+            let command = read_command(pid);
+            if !IGNORED.iter().any(|ignored| command.contains(ignored)) {
+                shells.push((pid, running, command));
+            }
+        }
+        if running > SEARCH_THRESHOLD_MINUTES * 60 && descends_from(pid, session, &processes) {
+            let command = read_command(pid);
+            if is_search(&stat.comm, &command) {
+                searches.push((pid, running, command));
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    if !searches.is_empty() {
+        sections.push(format!(
+            "File searches this session started over {SEARCH_THRESHOLD_MINUTES} minutes ago that are still running:\n\
+             {}\nA search finishes in seconds, so these are stuck, likely reading a stdin that \
+             never closes. Kill each, then rerun it with an explicit path under `timeout`.",
+            list(&mut searches)
+        ));
+    }
+    if !shells.is_empty() {
+        sections.push(format!(
+            "Shells this session started over {THRESHOLD_MINUTES} minutes ago and has not stopped:\n\
+             {}\nCheck whether each is still doing work. If not, kill it.",
+            list(&mut shells)
+        ));
+    }
+    if sections.is_empty() {
         return None;
     }
-    stale.sort_unstable_by_key(|(pid, _, _)| *pid);
+    Some(sections.join("\n\n"))
+}
 
-    let lines: Vec<String> = stale
+/// One line per process, by pid.
+fn list(found: &mut [(u32, u64, String)]) -> String {
+    found.sort_unstable_by_key(|(pid, _, _)| *pid);
+    found
         .iter()
         .map(|(pid, elapsed, command)| {
             let command: String = command.chars().take(MAX_COMMAND_CHARS).collect();
             format!("  pid {pid}, running {} minutes: {command}", elapsed / 60)
         })
-        .collect();
-    Some(format!(
-        "Shells this session started over {THRESHOLD_MINUTES} minutes ago and has not stopped:\n\
-         {}\nCheck whether each is still doing work. If not, kill it.",
-        lines.join("\n")
-    ))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `ancestor` is among `pid`'s parents.
+fn descends_from(mut pid: u32, ancestor: u32, processes: &HashMap<u32, Stat>) -> bool {
+    // Bounded, in case a pid is reused into a cycle mid-walk.
+    for _ in 0..64 {
+        let Some(stat) = processes.get(&pid) else {
+            return false;
+        };
+        if stat.ppid == ancestor {
+            return true;
+        }
+        if stat.ppid <= 1 {
+            return false;
+        }
+        pid = stat.ppid;
+    }
+    false
+}
+
+/// Whether a process is a file search, by its name and command line.
+fn is_search(comm: &str, command: &str) -> bool {
+    SEARCHERS.contains(&comm) || (comm == "git" && command.split(' ').skip(1).any(|w| w == "grep"))
 }
 
 /// The nearest ancestor named `claude`, which is the session that ran this hook.
@@ -95,6 +156,7 @@ fn read_command(pid: u32) -> String {
 }
 
 struct Stat {
+    comm: String,
     ppid: u32,
     start_ticks: u64,
 }
@@ -106,8 +168,11 @@ fn read_stat(pid: u32) -> Option<Stat> {
 fn parse_stat(raw: &str) -> Option<Stat> {
     // The command name is parenthesized and may itself hold spaces or parens,
     // so count fields from the last closing paren: state is field 3 of stat(5).
-    let fields: Vec<&str> = raw.rsplit_once(')')?.1.split_whitespace().collect();
+    let (head, tail) = raw.rsplit_once(')')?;
+    let comm = head.split_once('(')?.1.to_string();
+    let fields: Vec<&str> = tail.split_whitespace().collect();
     Some(Stat {
+        comm,
         ppid: fields.get(1)?.parse().ok()?,
         start_ticks: fields.get(19)?.parse().ok()?,
     })
@@ -122,6 +187,7 @@ mod tests {
         let raw = "139497 (cat) R 139495 139497 139495 0 -1 4194304 89 0 0 0 0 0 0 0 20 0 1 0 \
                    32947201 17518592 429";
         let stat = parse_stat(raw).unwrap();
+        assert_eq!(stat.comm, "cat");
         assert_eq!(stat.ppid, 139495);
         assert_eq!(stat.start_ticks, 32947201);
     }
@@ -130,8 +196,30 @@ mod tests {
     fn survives_a_command_name_with_spaces_and_parens() {
         let raw = "42 (tmux: (server)) S 7 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 900 0 0";
         let stat = parse_stat(raw).unwrap();
+        assert_eq!(stat.comm, "tmux: (server)");
         assert_eq!(stat.ppid, 7);
         assert_eq!(stat.start_ticks, 900);
+    }
+
+    #[test]
+    fn counts_git_only_when_it_greps() {
+        assert!(is_search("rg", "rg -n foo"));
+        assert!(is_search("git", "git -C repo grep -n foo"));
+        assert!(!is_search("git", "git log --grep foo"));
+        assert!(!is_search("bash", "bash -c rg foo"));
+    }
+
+    #[test]
+    fn walks_up_to_the_session() {
+        let stat = |ppid| Stat {
+            comm: String::new(),
+            ppid,
+            start_ticks: 0,
+        };
+        let processes =
+            HashMap::from([(30, stat(20)), (20, stat(10)), (10, stat(1)), (40, stat(1))]);
+        assert!(descends_from(30, 10, &processes));
+        assert!(!descends_from(40, 10, &processes));
     }
 
     #[test]
