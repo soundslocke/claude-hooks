@@ -13,13 +13,13 @@ set -euo pipefail
 
 terms="${CLAUDE_HOOKS_PRIVATE_TERMS:-$HOME/.config/claude-hooks/private-terms}"
 
-if [[ ! -s "$terms" ]]; then
+patterns=$(grep -vE '^\s*(#|$)' "$terms" 2>/dev/null || true)
+
+if [[ -z "$patterns" ]]; then
     echo "claude-hooks: $terms is missing or empty." >&2
     echo "Create it with the private terms for this machine before committing." >&2
     exit 1
 fi
-
-patterns=$(grep -vE '^\s*(#|$)' "$terms")
 
 scan() {
     local hits
@@ -38,6 +38,8 @@ added_lines() {
 case "${1:-}" in
     staged)
         git diff --cached -U0 | added_lines | scan "the staged changes"
+        git diff --cached -z --name-only --diff-filter=d | tr '\0' '\n' |
+            scan "the staged file names"
         ;;
     message)
         grep -v '^#' "$2" | scan "the commit message"
@@ -46,13 +48,16 @@ case "${1:-}" in
         zero=0000000000000000000000000000000000000000
         while read -r _ local_sha _ remote_sha; do
             [[ "$local_sha" == "$zero" ]] && continue
+            # A new branch has only the commits no remote holds to check.
             if [[ "$remote_sha" == "$zero" ]]; then
-                range="$local_sha"
+                revs=("$local_sha" --not --remotes)
             else
-                range="$remote_sha..$local_sha"
+                revs=("$remote_sha..$local_sha")
             fi
-            git log -p --format='%B' "$range" | added_lines | scan "the pushed commits"
-            git log --format='%B' "$range" | scan "the pushed commit messages"
+            git log -p --format='%B' "${revs[@]}" | added_lines | scan "the pushed commits"
+            git log --format='%B' "${revs[@]}" | scan "the pushed commit messages"
+            git log -z --name-only --diff-filter=d --format= "${revs[@]}" | tr '\0' '\n' |
+                scan "the pushed file names"
         done
         ;;
     *)
