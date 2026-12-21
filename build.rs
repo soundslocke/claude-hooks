@@ -90,7 +90,12 @@ fn parse_rule(rule: &Value, home: &str) -> Result<Rule, String> {
 
     let not = strings(rule.get("not").ok_or("missing `not`")?, "not")?
         .iter()
-        .map(|command| command.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .map(|command| {
+            command
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     if not.is_empty() || not.iter().any(Vec::is_empty) {
         return Err("`not` needs at least one non-empty command".into());

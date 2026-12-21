@@ -467,7 +467,10 @@ fn loop_var(words: &[Word]) -> Option<(usize, &str)> {
 
 /// The variable an assignment word sets.
 fn assigned(word: &str) -> Option<&str> {
-    ASSIGNMENT.captures(word).and_then(|c| c.get(1)).map(|m| m.as_str())
+    ASSIGNMENT
+        .captures(word)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
 }
 
 /// Where a reader's data arguments start, if the command is a reader and
@@ -490,13 +493,15 @@ fn reader_args(words: &[Word]) -> Option<usize> {
 /// Whether `word` is one of `options`, a long one perhaps abbreviated or
 /// given a value with `=`, a short one perhaps in a cluster such as `-nO`.
 fn runs_command(word: &str, options: &[&str]) -> bool {
-    options.iter().any(|option| match option.strip_prefix("--") {
-        Some(long) => word.strip_prefix("--").is_some_and(|given| {
-            let name = given.split('=').next().unwrap_or(given);
-            !name.is_empty() && long.starts_with(name)
-        }),
-        None => word.starts_with('-') && !word.starts_with("--") && word.contains(&option[1..]),
-    })
+    options
+        .iter()
+        .any(|option| match option.strip_prefix("--") {
+            Some(long) => word.strip_prefix("--").is_some_and(|given| {
+                let name = given.split('=').next().unwrap_or(given);
+                !name.is_empty() && long.starts_with(name)
+            }),
+            None => word.starts_with('-') && !word.starts_with("--") && word.contains(&option[1..]),
+        })
 }
 
 /// git's subcommand and its index, past the global options that change
@@ -849,7 +854,8 @@ mod tests {
 
     #[test]
     fn ignores_loop_lists_that_only_feed_searches() {
-        let search = r#"for l in zip ftp; do h=$(rg -n "lib\(.*${l}" app | wc -l); echo "$l $h"; done"#;
+        let search =
+            r#"for l in zip ftp; do h=$(rg -n "lib\(.*${l}" app | wc -l); echo "$l $h"; done"#;
         assert!(bash(search).is_none());
         let git = r#"for lib in ftp zip; do echo "== $lib"; git grep -n -e "import $lib" HEAD | wc -l; done"#;
         assert!(bash(git).is_none());
@@ -894,7 +900,10 @@ mod tests {
         let reason = bash(&long).unwrap();
         let line = reason.lines().last().unwrap();
         assert!(line.starts_with("- ssh, in the command: ...aaa"), "{line}");
-        assert!(line.contains("ssh h bbb") && line.ends_with("bbb..."), "{line}");
+        assert!(
+            line.contains("ssh h bbb") && line.ends_with("bbb..."),
+            "{line}"
+        );
     }
 
     #[test]
@@ -908,7 +917,9 @@ mod tests {
     fn lists_a_line_once_for_all_it_matches() {
         let reason = bash("cat > f.py <<'EOF'\nP = 'ssh scp'\nEOF\npython3 f.py").unwrap();
         let written = "the heredoc cat writes out, on a line that runs a script";
-        assert!(reason.ends_with(&format!("Matched:\n- ssh, scp, in {written}: P = 'ssh scp'")));
+        assert!(reason.ends_with(&format!(
+            "Matched:\n- ssh, scp, in {written}: P = 'ssh scp'"
+        )));
     }
 
     #[test]
