@@ -1,10 +1,13 @@
 //! Compiles the command rules in the settings file into the binary, so the
 //! hook reads no file at runtime. The file is `settings.toml` at the repo
 //! root, ignored by git because this repo is public, or the path
-//! `CLAUDE_HOOKS_SETTINGS` names. A missing file means no rules; a malformed
-//! one fails the build.
+//! `CLAUDE_HOOKS_SETTINGS` names. A missing file means no rules; one that is
+//! malformed or cannot be read fails the build.
 
+use std::env::var;
 use std::fmt::Write as _;
+use std::fs::{read_to_string, write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
@@ -13,20 +16,19 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CLAUDE_HOOKS_SETTINGS");
 
-    let home = std::env::var("HOME").unwrap_or_default();
-    let path = std::env::var("CLAUDE_HOOKS_SETTINGS")
+    let home = var("HOME").unwrap_or_default();
+    let path = var("CLAUDE_HOOKS_SETTINGS")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("settings.toml")
-        });
+        .unwrap_or_else(|_| Path::new(&var("CARGO_MANIFEST_DIR").unwrap()).join("settings.toml"));
 
     // A missing file makes cargo rerun this script on every build, which is
     // cheap and picks the file up as soon as it is created.
     println!("cargo:rerun-if-changed={}", path.display());
 
-    let rules = match std::fs::read_to_string(&path) {
+    let rules = match read_to_string(&path) {
         Ok(text) => parse(&text, &home).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
-        Err(_) => Vec::new(),
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("{}: {e}", path.display()),
     };
 
     let mut out = String::from("pub(crate) const RULES: &[Rule] = &[\n");
@@ -50,8 +52,8 @@ fn main() {
     }
     out.push_str("];\n");
 
-    let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("command_rules.rs");
-    std::fs::write(dest, out).unwrap();
+    let dest = Path::new(&var("OUT_DIR").unwrap()).join("command_rules.rs");
+    write(dest, out).unwrap();
 }
 
 struct Rule {
