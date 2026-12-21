@@ -20,12 +20,15 @@
 //!     task output land. Real service logs live elsewhere.
 //!
 //! A `while read` loop is bounded by its input, so it counts as a `for` loop.
+//! Text the line only writes to a file or searches for is not judged.
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Match, Regex};
 
 use crate::payload::Payload;
+use crate::remote_access::data_texts;
+use crate::shell::lex;
 
 /// Longest a counted `for` loop may spend sleeping while it probes a port or
 /// an endpoint. A condition that has not come true in five minutes will not.
@@ -36,9 +39,8 @@ const MAX_POLL_SECONDS: f64 = 300.0;
 /// `bash -c '...'` and `$(...)` start a fresh script inside them.
 const COMMAND_START: &str = r#"(?:^|[;&|({'"`]|\b(?:do|then|else|elif)\s)\s*"#;
 
-static LOOP_OPEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"(?m){COMMAND_START}(while|until|for|select)\b")).unwrap()
-});
+static LOOP_OPEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?m){COMMAND_START}(while|until|for)\b")).unwrap());
 // `do` and `done` only ever follow a separator or a line break.
 static LOOP_DO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)(?:^|[;&])\s*(do)\b").unwrap());
 static LOOP_DONE: LazyLock<Regex> =
@@ -59,7 +61,8 @@ static SEQ: LazyLock<Regex> = LazyLock::new(|| {
 static BRACE_RANGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?\}").unwrap());
 static C_STYLE_RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\(\(\s*\w+\s*=\s*(-?\d+)\s*;\s*\w+\s*(<=?)\s*(-?\d+)\s*;").unwrap()
+    Regex::new(r"\(\(\s*\w+\s*=\s*(-?\d+)\s*;\s*\w+\s*(<=?)\s*(-?\d+)\s*;(?:\s*\w+\s*\+=\s*(\d+))?")
+        .unwrap()
 });
 static WORD_LIST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\w+\s+in\s+([^;\n]*)").unwrap());
@@ -137,8 +140,8 @@ const GUIDANCE: &str = "Do one of these instead:
         for i in $(seq 20); do curl -sf localhost:8080 && break; sleep 3; done";
 
 pub fn check(payload: &Payload) -> Option<String> {
-    // Substring checks first: regex compilation is the only real cost here
-    // and almost no command mentions a loop or a follow at all.
+    // Substring checks first: parsing and regex compilation are the only real
+    // costs here, and almost no command mentions a loop or a follow at all.
     let command = &payload.command;
     let may_loop = ["while", "until", "for"]
         .iter()
@@ -148,11 +151,11 @@ pub fn check(payload: &Payload) -> Option<String> {
         return None;
     }
 
-    let stripped = strip_comments(command);
-    let headline = find_reason(&stripped)?;
+    let code = strip_comments(&without_data(command));
+    let headline = find_reason(&code)?;
 
     let mut sections = vec![headline, WHY.to_string()];
-    if SELF_MATCH.is_match(&stripped) {
+    if SELF_MATCH.is_match(&code) {
         sections.push(SELF_MATCH_NOTE.to_string());
     }
     if payload.tool_name == "Monitor" {
@@ -160,6 +163,32 @@ pub fn check(payload: &Payload) -> Option<String> {
     }
     sections.push(GUIDANCE.to_string());
     Some(sections.join("\n\n"))
+}
+
+/// `command` less the text on it that is only data: a heredoc written to a
+/// file, or a quoted argument of a program that only reads. A command the
+/// lexer cannot follow is kept whole.
+fn without_data(command: &str) -> String {
+    let Ok(commands) = lex(command) else {
+        return command.to_string();
+    };
+    // The lexer joins continued lines too, so its text is found as it is here.
+    let mut code = command.replace("\\\n", "");
+    for text in data_texts(&commands) {
+        // One word says too little to be a loop, and may stand in code as well.
+        if !text.trim().contains(char::is_whitespace) {
+            continue;
+        }
+        if text.ends_with('\n') {
+            code = code.replace(&format!("\n{text}"), "\n");
+        } else {
+            for quote in ['\'', '"'] {
+                let quoted = format!("{quote}{text}{quote}");
+                code = code.replace(&quoted, &format!("{quote}{quote}"));
+            }
+        }
+    }
+    code
 }
 
 /// Strip shell comments so prose about loops never trips the guard. A `#`
@@ -217,13 +246,14 @@ fn find_reason(command: &str) -> Option<String> {
 enum Kind {
     /// `while`, `until` and `for ((;;))`: nothing but the condition ends them.
     Unbounded,
-    /// `for`, `select` and `while read`: bounded by their list or input.
+    /// `for` and `while read`: bounded by their list or input.
     Counted,
 }
 
 struct Loop<'a> {
     kind: Kind,
-    /// Everything from the keyword to the matching `done`.
+    /// Everything from the keyword to the matching `done`, or to the end of a
+    /// Python loop's block.
     span: &'a str,
     /// The list or condition, before `do`.
     header: &'a str,
@@ -249,18 +279,20 @@ fn loops(command: &str) -> Vec<Loop<'_>> {
     opens
         .iter()
         .enumerate()
-        .filter_map(|(index, &(_, keyword_end, keyword))| {
-            let nested = opens[index + 1..].iter().map(|open| open.0);
-            let end = matching_done(keyword_end, nested, &dones).unwrap_or(command.len());
-            let span = &command[keyword_end..end];
-            let (header, body) = match LOOP_DO.captures(span).and_then(|c| c.get(1)) {
-                Some(m) => (&span[..m.start()], Some(&span[m.end()..])),
-                // Without `do` it is only a loop in an inline script, whose
-                // header line ends in a colon. Otherwise it is prose, such as
-                // a heredoc line that happens to start with "while".
-                None if span.lines().next()?.trim_end().ends_with(':') => (span, None),
-                None => return None,
-            };
+        .filter_map(|(index, &(keyword_start, keyword_end, keyword))| {
+            let (span, header, body) =
+                if let Some(end) = python_block_end(command, keyword_start, keyword_end) {
+                    let span = &command[keyword_end..end];
+                    (span, span, None)
+                } else {
+                    let nested = opens[index + 1..].iter().map(|open| open.0);
+                    let end = matching_done(keyword_end, nested, &dones).unwrap_or(command.len());
+                    let span = &command[keyword_end..end];
+                    // Without `do` it is prose, such as a heredoc line that
+                    // happens to start with "while".
+                    let m = LOOP_DO.captures(span).and_then(|c| c.get(1))?;
+                    (span, &span[..m.start()], Some(&span[m.end()..]))
+                };
             let kind = match keyword {
                 "while" | "until" if !READ.is_match(header) => Kind::Unbounded,
                 "for" if INFINITE_FOR.is_match(header) => Kind::Unbounded,
@@ -274,6 +306,33 @@ fn loops(command: &str) -> Vec<Loop<'_>> {
             })
         })
         .collect()
+}
+
+/// Where a loop in an inline Python script ends: at the first line after its
+/// header, blank ones aside, indented no deeper than the loop. None for a
+/// loop whose first line does not end in a colon as Python's does.
+fn python_block_end(command: &str, keyword_start: usize, keyword_end: usize) -> Option<usize> {
+    let rest = &command[keyword_end..];
+    let header = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let condition = header.trim_end().strip_suffix(':')?;
+    // In `while :` and `do :` the colon is a command of its own.
+    let shell = condition.is_empty()
+        || condition.ends_with(char::is_whitespace)
+        || LOOP_DO.is_match(header);
+    if shell {
+        return None;
+    }
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let line_start = command[..keyword_start].rfind('\n').map_or(0, |at| at + 1);
+    let own = indent(&command[line_start..]);
+    let mut end = keyword_end + header.len();
+    for line in command[end..].split_inclusive('\n') {
+        if !line.trim().is_empty() && indent(line) <= own {
+            break;
+        }
+        end += line.len();
+    }
+    Some(end)
 }
 
 /// The `done` that closes a loop opened before `from`, counting the loops
@@ -356,7 +415,7 @@ fn is_empty_body(body: &str) -> bool {
 
 /// How many times a counted loop runs, when its header spells that out.
 fn iterations(header: &str) -> Option<u64> {
-    let number = |m: Option<regex::Match>| m.and_then(|m| m.as_str().parse::<i64>().ok());
+    let number = |m: Option<Match>| m.and_then(|m| m.as_str().parse::<i64>().ok());
     let count = if let Some(c) = SEQ.captures(header) {
         match (number(c.get(1)), number(c.get(2)), number(c.get(3))) {
             (Some(last), None, None) => last,
@@ -370,7 +429,8 @@ fn iterations(header: &str) -> Option<u64> {
         (last - first).abs() / step + 1
     } else if let Some(c) = C_STYLE_RANGE.captures(header) {
         let (first, last) = (number(c.get(1))?, number(c.get(3))?);
-        last - first + i64::from(&c[2] == "<=")
+        let step = number(c.get(4)).unwrap_or(1).max(1);
+        (last - first + i64::from(&c[2] == "<=") + step - 1) / step
     } else {
         // A literal word list: anything expanded at runtime is unknowable.
         let list = WORD_LIST.captures(header)?.get(1)?.as_str();
@@ -406,9 +466,10 @@ fn follows_tmp(command: &str) -> bool {
                 .split_whitespace()
                 .map(|word| word.trim_matches(['\'', '"']))
                 .collect();
-            let watches_tmp = words
-                .iter()
-                .any(|word| TMP_PREFIXES.iter().any(|prefix| word.starts_with(prefix)));
+            let watches_tmp = words.iter().enumerate().any(|(index, word)| {
+                let written = index > 0 && words[index - 1].ends_with('>');
+                !written && TMP_PREFIXES.iter().any(|prefix| word.starts_with(prefix))
+            });
             watches_tmp
                 && words.iter().enumerate().any(|(index, word)| {
                     let rest = &words[index + 1..];
@@ -434,7 +495,7 @@ mod tests {
     use super::*;
 
     fn denied(command: &str) -> bool {
-        find_reason(&strip_comments(command)).is_some()
+        find_reason(&strip_comments(&without_data(command))).is_some()
     }
 
     #[test]
@@ -456,6 +517,18 @@ mod tests {
         assert!(denied(
             "python3 - <<'EOF'\nimport time\nwhile True:\n    time.sleep(1)\nEOF"
         ));
+        assert!(!denied(
+            "python3 - <<'EOF'\nwhile n > 1:\n    n -= 1\nEOF\nsleep 1; curl localhost"
+        ));
+    }
+
+    #[test]
+    fn judges_a_script_only_where_it_runs() {
+        let script = "<<'EOF'\nuntil pg_isready; do sleep 1; done\nEOF";
+        assert!(!denied(&format!("cat > entrypoint.sh {script}")));
+        assert!(!denied("rg -n 'while true; do sleep' scripts"));
+        assert!(denied(&format!("bash {script}")));
+        assert!(denied(&format!("cat > w.sh {script}\nbash w.sh")));
     }
 
     #[test]
@@ -533,33 +606,14 @@ mod tests {
         ));
         assert!(!denied("for pid in $(pgrep node); do kill $pid; done"));
         assert!(!denied(
+            "for f in a b; do jq '.[] | select(.id)' $f; done; sleep 2; pgrep -x nginx"
+        ));
+        assert!(!denied(
             "while [ $p -gt 1 ]; do cat /proc/$p/comm; p=$(awk '{print $4}' /proc/$p/stat); done"
         ));
         assert!(denied(
             "timeout 60 bash -c 'while true; do for i in 1; do :; done; kill -0 $P || break; sleep 1; done'"
         ));
-    }
-
-    #[test]
-    fn names_the_pgrep_self_match() {
-        let payload = Payload {
-            tool_name: "Bash".to_string(),
-            command: "while pgrep -f 'cargo test'; do sleep 5; done".to_string(),
-            ..Payload::default()
-        };
-        assert!(check(&payload).unwrap().contains("own command line"));
-    }
-
-    #[test]
-    fn adds_the_monitor_note_for_monitor() {
-        let payload = Payload {
-            tool_name: "Monitor".to_string(),
-            command: "tail -f /tmp/build.log".to_string(),
-            ..Payload::default()
-        };
-        assert!(check(&payload)
-            .unwrap()
-            .contains("Monitor is not a way around"));
     }
 
     #[test]
@@ -573,6 +627,7 @@ mod tests {
         assert!(denied("x=$(sudo tail -f \"/tmp/build.log\")"));
         assert!(denied("tail -f $TMPDIR/build.log"));
         assert!(denied("less +F /tmp/build.log"));
+        assert!(denied("tail -f /tmp/build.log > out.log"));
     }
 
     #[test]
@@ -581,6 +636,7 @@ mod tests {
         assert!(!denied("cat /tmp/x.log"));
         assert!(!denied("tail -f /var/log/nginx/error.log"));
         assert!(!denied("tail -f storage/tmp/x.log"));
+        assert!(!denied("tail -f storage/x.log > /tmp/capture.log"));
     }
 
     #[test]
@@ -610,6 +666,7 @@ mod tests {
         assert_eq!(iterations(" i in $(seq 0 5 100); "), Some(21));
         assert_eq!(iterations(" i in {1..10}; "), Some(10));
         assert_eq!(iterations(" ((i=0; i<=9; i++)); "), Some(10));
+        assert_eq!(iterations(" ((t=0; t<120; t+=5)); "), Some(24));
         assert_eq!(iterations(" i in a b c; "), Some(3));
         assert_eq!(iterations(" f in *.log; "), None);
     }

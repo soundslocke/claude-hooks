@@ -11,10 +11,16 @@
 //!   - `--target-dir` or `CARGO_TARGET_DIR=` pointing into a bulk-hostile
 //!     location (RAM-backed or synced; see `HOSTILE`).
 //!   - A cargo build, test, run, bench, check or clippy whose workspace (from
-//!     `--manifest-path`, the last `cd` before it, or the session's cwd) sits
-//!     in such a location, with no target directory set elsewhere.
+//!     `--manifest-path`, or the directory it runs in) sits in such a
+//!     location, with no target directory set elsewhere.
+//!
+//! A line that cannot be parsed is allowed.
+
+use std::env::var;
+use std::path::Path;
 
 use crate::payload::Payload;
+use crate::script::{launch, locate, plain, scripts, SHELLS};
 
 /// RAM-backed (tmpfs) and synced locations. Prefix matches on a path.
 const HOSTILE: &[&str] = &[
@@ -38,167 +44,93 @@ const ADVICE: &str = "Build output runs to gigabytes. Put it on local disk inste
 client that holds gigabytes of RAM. Keep only code and small results there.";
 
 pub fn check(payload: &Payload) -> Option<String> {
-    check_with(payload, std::env::var("CARGO_TARGET_DIR").ok().as_deref())
+    check_with(payload, var("CARGO_TARGET_DIR").ok().as_deref())
 }
 
-/// Hand-parsed rather than matched with regexes: compiling them cost 600 us on
-/// every command that mentions cargo, against a budget of well under 1 ms.
+/// Reads the line through the lexer the other guards share, which compiles no
+/// regex for an ordinary one. Compiling some here would add 600 us to every
+/// command that mentions cargo, against a budget of well under 1 ms.
 fn check_with(payload: &Payload, env_target: Option<&str>) -> Option<String> {
     let command = &payload.command;
     if !command.contains("cargo") && !command.contains("CARGO_TARGET_DIR") {
         return None;
     }
-    let words = words(command);
-
-    let mut explicit: Vec<&str> = Vec::new();
-    for (i, word) in words.iter().enumerate() {
-        if let Some(dir) = word
-            .text
-            .strip_prefix("CARGO_TARGET_DIR=")
-            .or_else(|| word.text.strip_prefix("--target-dir="))
-        {
-            // A quoted value (`CARGO_TARGET_DIR="/tmp/t"`) arrives as the next word.
-            if dir.is_empty() {
-                explicit.extend(words.get(i + 1).map(|next| next.text));
+    let scripts = scripts(command, &payload.cwd).ok()?;
+    let mut exported = env_target.map(str::to_string);
+    for script in &scripts {
+        for (command, dir) in script.commands.iter().zip(&script.dirs) {
+            let words = plain(command);
+            let Some(launch) = launch(&words) else {
+                continue;
+            };
+            // Assignments stand before the program, or are what `export` is given.
+            let assignments = if launch.name == "export" {
+                launch.args
             } else {
-                explicit.push(dir);
+                &words[..words.len() - launch.args.len() - 1]
+            };
+            let assigned = assignments
+                .iter()
+                .find_map(|word| word.strip_prefix("CARGO_TARGET_DIR="));
+            // A shell passes its environment on to the string it runs.
+            let passed_on = launch.name == "export" || SHELLS.contains(&launch.name);
+            if let Some(target) = assigned.filter(|_| passed_on) {
+                exported = Some(target.to_string());
             }
-        } else if word.text == "--target-dir" {
-            explicit.extend(words.get(i + 1).map(|next| next.text));
-        }
-    }
-    if let Some(dir) = explicit.iter().find(|dir| hostile(dir)) {
-        return Some(format!(
-            "DENIED: cargo target directory `{dir}` is in RAM or a synced folder.\n\n{ADVICE}"
-        ));
-    }
-    if !explicit.is_empty() || env_target.is_some_and(|dir| !hostile(dir)) {
-        return None;
-    }
 
-    let mut workspace = payload.cwd.clone();
-    let mut built = false;
-    for (i, word) in words.iter().enumerate() {
-        if !word.starts_command {
-            continue;
-        }
-        let program = word.text.rsplit('/').next().unwrap_or(word.text);
-        let rest = &words[i + 1..];
-        let args = || {
-            rest.iter()
-                .take_while(|w| !w.starts_command)
-                .map(|w| w.text)
-        };
-        if program == "cd" {
-            if let Some(dir) = args().next() {
-                workspace = resolve(&workspace, dir);
-            }
-        } else if program == "cargo" {
-            let verb = args().find(|w| !w.starts_with('-') && !w.starts_with('+'));
-            if verb.is_some_and(|verb| BUILDS.contains(&verb)) {
-                if let Some(manifest) = manifest_path(args()) {
-                    workspace = manifest;
+            // What follows `--` is for the program cargo runs.
+            let args: &[&str] = match launch.args.split(|arg| *arg == "--").next() {
+                Some(args) if launch.name == "cargo" => args,
+                _ => &[],
+            };
+            let builds = args
+                .iter()
+                .find(|arg| !arg.starts_with(['-', '+']))
+                .is_some_and(|verb| BUILDS.contains(verb));
+
+            let target = option(args, "--target-dir")
+                .or(assigned)
+                .or(exported.as_deref().filter(|_| builds));
+            if let Some(target) = target {
+                let target = locate(target, dir);
+                if hostile(&target) {
+                    return Some(format!(
+                        "DENIED: cargo target directory `{}` is in RAM or a synced \
+                         folder.\n\n{ADVICE}",
+                        target.display()
+                    ));
                 }
-                built = true;
-                break;
+                continue;
+            }
+            let manifest = option(args, "--manifest-path").map(|path| locate(path, dir));
+            let workspace = manifest.as_deref().and_then(Path::parent).unwrap_or(dir);
+            if builds && hostile(workspace) {
+                return Some(format!(
+                    "DENIED: this cargo build writes its default `target/` inside `{}`, which \
+                     is in RAM or a synced folder.\n\n{ADVICE}",
+                    workspace.display()
+                ));
             }
         }
-    }
-    if !built || !hostile(&workspace) {
-        return None;
-    }
-    Some(format!(
-        "DENIED: this cargo build writes its default `target/` inside `{workspace}`, which \
-         is in RAM or a synced folder.\n\n{ADVICE}"
-    ))
-}
-
-struct Word<'a> {
-    text: &'a str,
-    /// Whether this word is where a command starts: after a separator, an
-    /// opening quote (`bash -c '...'`), a keyword that begins a command list,
-    /// or the `VAR=value` assignments that may precede a program.
-    starts_command: bool,
-}
-
-/// Whitespace-separated words with quotes dropped and shell separators
-/// marking where commands start. Rough by design, like the regex guards.
-fn words(command: &str) -> Vec<Word<'_>> {
-    let mut out = Vec::new();
-    let mut at_command = true;
-    let mut start: Option<usize> = None;
-    for (i, c) in command.char_indices() {
-        let separator = matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '\n');
-        let quote = matches!(c, '\'' | '"');
-        if separator || quote || c.is_whitespace() {
-            if let Some(s) = start.take() {
-                push(&mut out, &command[s..i], &mut at_command);
-            } else if quote {
-                // An opening quote after whitespace or a separator starts a
-                // script of its own, as in `bash -c 'cd /tmp && cargo build'`.
-                at_command = true;
-            }
-            if separator {
-                at_command = true;
-            }
-        } else if start.is_none() {
-            start = Some(i);
-        }
-    }
-    if let Some(s) = start {
-        push(&mut out, &command[s..], &mut at_command);
-    }
-    out
-}
-
-fn push<'a>(out: &mut Vec<Word<'a>>, text: &'a str, at_command: &mut bool) {
-    let assignment = is_assignment(text);
-    out.push(Word {
-        text,
-        starts_command: *at_command && !assignment,
-    });
-    *at_command = (*at_command && assignment) || matches!(text, "do" | "then" | "else" | "elif");
-}
-
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
-}
-
-/// The directory of a `--manifest-path` argument.
-fn manifest_path<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<String> {
-    while let Some(arg) = args.next() {
-        let path = match arg.strip_prefix("--manifest-path=") {
-            Some(path) => path,
-            None if arg == "--manifest-path" => args.next()?,
-            None => continue,
-        };
-        return Some(
-            path.rsplit_once('/')
-                .map_or(".", |(dir, _)| dir)
-                .to_string(),
-        );
     }
     None
 }
 
-fn hostile(path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    HOSTILE.iter().any(|prefix| {
-        let bare = prefix.trim_end_matches('/');
-        path == bare || path.starts_with(prefix)
-    })
+/// The value of a long option, given as `--name value` or `--name=value`.
+fn option<'a>(args: &[&'a str], name: &str) -> Option<&'a str> {
+    args.iter()
+        .enumerate()
+        .find_map(|(i, arg)| match arg.strip_prefix(name)? {
+            "" => args.get(i + 1).copied(),
+            rest => rest.strip_prefix('='),
+        })
 }
 
-/// `dir` as an absolute path when it is relative to `cwd`; `~` and variables
-/// stay as written, since none of them expand into a hostile location here.
-fn resolve(cwd: &str, dir: &str) -> String {
-    if dir.starts_with('/') || dir.starts_with('~') || dir.starts_with('$') || cwd.is_empty() {
-        dir.to_string()
-    } else {
-        format!("{}/{dir}", cwd.trim_end_matches('/'))
-    }
+fn hostile(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    HOSTILE
+        .iter()
+        .any(|prefix| path == prefix.trim_end_matches('/') || path.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -250,6 +182,18 @@ mod tests {
         )
         .is_some());
         assert!(check_with(&payload("/tmp/x", "cd crate && cargo check"), None).is_some());
+        for command in [
+            "RUSTFLAGS=\"-C target-cpu=native\" cargo build",
+            "time cargo build",
+            "cargo build --target-dir target-avx",
+            "cargo run --manifest-path proto/Cargo.toml",
+            "cd /home/u/x && cargo build && cd /tmp/x && cargo build",
+        ] {
+            assert!(
+                check_with(&payload("/tmp/x", command), None).is_some(),
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -259,6 +203,8 @@ mod tests {
             "cargo test -p cobb",
             "cd /home/u/code/other && cargo clippy",
             "cargo build --target-dir ~/code/x-out/target",
+            "cd /tmp/x && rg -n 'cargo test' .",
+            "(cd /tmp/x && tar xf ../s.tgz) && cargo build",
         ] {
             assert!(
                 check_with(&payload(REPO, command), None).is_none(),
@@ -272,6 +218,11 @@ mod tests {
         let tmp = "/tmp/claude-1000/x/scratchpad/antipode";
         assert!(check_with(
             &payload(tmp, "cargo build --target-dir /home/u/code/x-out/t"),
+            None
+        )
+        .is_none());
+        assert!(check_with(
+            &payload(tmp, "export CARGO_TARGET_DIR=/home/u/t && cargo build"),
             None
         )
         .is_none());
