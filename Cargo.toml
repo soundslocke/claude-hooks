@@ -2,12 +2,11 @@
 name = "claude-hooks"
 version = "0.1.0"
 edition = "2021"
-description = "Claude Code PreToolUse guards as one sub-millisecond binary"
+description = "Claude Code PreToolUse guards as one fast binary"
 
 [dependencies]
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 serde_json = "1"
-shlex = "2"
 tree-sitter = "0.27.3"
 tree-sitter-bash = "0.25.1"
 
@@ -20,3 +19,6 @@ strip = true
 
 [build-dependencies]
 toml = "1.2.3"
+
+[lints.clippy]
+absolute_paths = "warn"

@@ -27,7 +27,6 @@ version = "0.1.0"
 dependencies = [
  "regex",
  "serde_json",
- "shlex",
  "toml",
  "tree-sitter",
  "tree-sitter-bash",
