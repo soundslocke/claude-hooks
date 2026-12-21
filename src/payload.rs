@@ -1,6 +1,8 @@
 //! The hook payload, reduced to the fields the guards read.
 
-use serde_json::Value;
+use std::iter::once;
+
+use serde_json::{from_str, Value};
 
 #[derive(Default)]
 pub struct Payload {
@@ -12,7 +14,13 @@ pub struct Payload {
     /// Text an edit would introduce: Write content, Edit new_string, every
     /// MultiEdit new_string.
     pub new_text: String,
+    /// Text an edit would replace: Edit old_string, every MultiEdit
+    /// old_string. Empty for a Write.
+    pub old_text: String,
     pub cwd: String,
+    /// Where the session keeps temporary files. Empty when it has no such
+    /// directory, and before Claude Code 2.1.257.
+    pub scratchpad_dir: String,
     /// The session's JSONL transcript.
     pub transcript_path: String,
     /// SQL handed to the Boost `database-query` MCP tool.
@@ -21,48 +29,42 @@ pub struct Payload {
 
 impl Payload {
     pub fn parse(raw: &str) -> Option<Payload> {
-        let value: Value = serde_json::from_str(raw).ok()?;
-        let input = value.get("tool_input").cloned().unwrap_or(Value::Null);
-        let text = |key: &str| {
-            input
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
+        let value: Value = from_str(raw).ok()?;
+        let input = value.get("tool_input").unwrap_or(&Value::Null);
 
-        let mut pieces: Vec<String> = Vec::new();
-        for key in ["content", "new_string"] {
-            if let Some(s) = input.get(key).and_then(Value::as_str) {
-                pieces.push(s.to_string());
-            }
-        }
-        if let Some(edits) = input.get("edits").and_then(Value::as_array) {
-            for edit in edits {
-                if let Some(s) = edit.get("new_string").and_then(Value::as_str) {
-                    pieces.push(s.to_string());
-                }
-            }
-        }
-
-        let field = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
+        // An Edit is one replacement, and a MultiEdit lists several in `edits`.
+        let edits = input.get("edits").and_then(Value::as_array);
+        let replacements: Vec<&Value> = once(input).chain(edits.into_iter().flatten()).collect();
+        let each = |key: &str| -> String {
+            replacements
+                .iter()
+                .filter_map(|edit| edit.get(key)?.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         };
 
         Some(Payload {
-            hook_event_name: field("hook_event_name"),
-            session_id: field("session_id"),
-            tool_name: field("tool_name"),
-            command: text("command"),
-            file_path: text("file_path"),
-            new_text: pieces.join("\n"),
-            cwd: field("cwd"),
-            transcript_path: field("transcript_path"),
-            query: text("query"),
+            hook_event_name: text(&value, "hook_event_name"),
+            session_id: text(&value, "session_id"),
+            tool_name: text(&value, "tool_name"),
+            command: text(input, "command"),
+            file_path: text(input, "file_path"),
+            // Only a Write has content, and it has no new_string.
+            new_text: text(input, "content") + &each("new_string"),
+            old_text: each("old_string"),
+            cwd: text(&value, "cwd"),
+            scratchpad_dir: text(&value, "scratchpad_dir"),
+            transcript_path: text(&value, "transcript_path"),
+            query: text(input, "query"),
         })
     }
+}
+
+/// The string at `key`, empty when there is none.
+fn text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
