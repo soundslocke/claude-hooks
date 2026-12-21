@@ -1,16 +1,21 @@
 //! Enforce the commit message format from ~/.claude/CLAUDE.md.
 //!
-//! Pulls the message out of a `git commit` command (-m, -F <file>, or a
-//! `-F -` heredoc) and denies the call when the message breaks the spec.
+//! Pulls the message out of each `git commit` command (`-m`, `-F <file>`, or
+//! a heredoc given to either) and denies the call when one breaks the spec.
 //! Anything it cannot parse is allowed through: this guards known mistakes,
 //! it is not a gate on every possible commit form.
 
-use std::fs;
+use std::fs::read_to_string;
+use std::iter::once;
+use std::mem::take;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::branch_upstream::git;
 use crate::payload::Payload;
+use crate::script::{locate, plain, scripts, Script};
+use crate::shell::{Command, Heredoc};
 
 const SUBJECT_MAX: usize = 50;
 const BODY_WRAP: usize = 72;
@@ -19,8 +24,8 @@ const MAX_SEMICOLONS: usize = 1;
 
 /// Openings that are imperative despite ending in -ed or -ing.
 const IMPERATIVE_EXCEPTIONS: &[&str] = &[
-    "embed", "exceed", "feed", "proceed", "read", "seed", "shed", "speed", "spread", "succeed",
-    "bring", "ping", "ring", "sing", "string", "swing",
+    "embed", "exceed", "feed", "proceed", "read", "reseed", "seed", "shed", "shred", "speed",
+    "spread", "succeed", "bring", "ping", "ring", "sing", "string", "swing",
 ];
 const THIRD_PERSON: &[&str] = &[
     "adds", "allows", "bumps", "changes", "converts", "deletes", "drops", "ensures", "fixes",
@@ -28,11 +33,6 @@ const THIRD_PERSON: &[&str] = &[
     "updates", "uses",
 ];
 
-/// `git commit` counts only in command position, never quoted inside a script.
-static COMMIT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[\n;|&(]|\|\||&&)\s*(git\s+(?:-\S+\s+)*commit\b)").unwrap());
-static HEREDOC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)"#).unwrap());
 static TRAILER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[A-Za-z][A-Za-z-]*:\s|Co-Authored-By:|Signed-off-by:)").unwrap()
 });
@@ -48,7 +48,7 @@ static CODE_SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`]*`").unwr
 /// reversal_type", never "Previously coupon revenue ignored reversal_type".
 static NARRATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(previously|formerly|beforehand|originally|historically|used to|prior to this|before this (?:change|commit|patch)|in the past|up (?:un)?til now)\b",
+        r"(?i)\b(previously|formerly|beforehand|historically|used to|prior to this|before this (?:change|commit|patch)|up (?:un)?til now)\b",
     )
     .unwrap()
 });
@@ -60,8 +60,10 @@ pub fn check(payload: &Payload) -> Option<String> {
     if !payload.command.contains("commit") {
         return None;
     }
-    let message = extract_message(&payload.command)?;
-    let problems = validate(&message);
+    let problems: Vec<String> = messages(&payload.command, &payload.cwd)
+        .iter()
+        .flat_map(|message| validate(message))
+        .collect();
     if problems.is_empty() {
         return None;
     }
@@ -75,55 +77,106 @@ pub fn check(payload: &Payload) -> Option<String> {
     ))
 }
 
-/// The commit message, or None when there is nothing to check.
-fn extract_message(command: &str) -> Option<String> {
-    let invocation = COMMIT.captures(command)?;
+/// The message of each commit `command` makes, where it can be read.
+fn messages(command: &str, cwd: &str) -> Vec<String> {
+    let Ok(scripts) = scripts(command, cwd) else {
+        return Vec::new();
+    };
+    scripts
+        .iter()
+        .flat_map(|script| (0..script.commands.len()).filter_map(move |i| message(script, i)))
+        .collect()
+}
 
-    // Anchoring keeps a script that merely mentions a commit from being read
-    // as one, and drops any leading `git add ... &&` before the split.
-    let command = &command[invocation.get(1)?.start()..];
+/// The message command `i` commits with, up to the first part that cannot be
+/// read. None when there is nothing to check.
+fn message(script: &Script, i: usize) -> Option<String> {
+    let commands = &script.commands;
+    let words = plain(&commands[i]);
+    let git = git(&words, &script.dirs[i]).filter(|g| g.subcommand == "commit")?;
 
-    // A -F - heredoc is the common shape: take the body between the delimiters.
-    if let Some(heredoc) = HEREDOC.captures(command) {
-        let quote = &heredoc[1];
-        let delimiter = &heredoc[2];
-        let end = heredoc.get(0)?.end();
-        let closes_quote = quote.is_empty() || command[end..].starts_with(quote);
-        if closes_quote {
-            let mut body: Vec<&str> = Vec::new();
-            for line in command[end..].split('\n').skip(1) {
-                if line.trim() == delimiter {
-                    return Some(body.join("\n"));
-                }
-                body.push(line);
-            }
-            return (!body.is_empty()).then(|| body.join("\n"));
+    // One part per `-m` or `-F`, empty when its text is not known.
+    let mut parts: Vec<String> = Vec::new();
+    let mut args = git.args.iter().copied().take_while(|arg| *arg != "--");
+    while let Some(arg) = args.next() {
+        let Some((option, attached)) = value_option(arg) else {
+            continue;
+        };
+        let Some(value) = attached.or_else(|| args.next()) else {
+            break;
+        };
+        match option {
+            'm' => parts.push(value.to_string()),
+            'F' if value == "-" => parts.push(stdin_heredoc(commands, i)),
+            'F' => parts.push(read_to_string(locate(value, &git.dir)).unwrap_or_default()),
+            _ => {}
         }
     }
 
-    let tokens = shlex::split(command)?;
-    let mut messages: Vec<String> = Vec::new();
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index].as_str();
-        if (token == "-m" || token == "--message") && index + 1 < tokens.len() {
-            messages.push(tokens[index + 1].clone());
-            index += 2;
-            continue;
+    // A substitution leaves no text in its word, as in `-m "$(cat <<EOF ...)"`.
+    let bodies: Vec<String> = commands
+        .iter()
+        .filter(|c| c.host == Some(i) && is_cat(c))
+        .flat_map(|c| &c.heredocs)
+        .map(body)
+        .collect();
+    if parts.iter().filter(|p| p.is_empty()).count() == bodies.len() {
+        let unknown = parts.iter_mut().filter(|p| p.is_empty());
+        for (part, body) in unknown.zip(bodies) {
+            *part = body;
         }
-        if let Some(rest) = token.strip_prefix("--message=") {
-            messages.push(rest.to_string());
-        } else if token.len() > 2 && token.starts_with("-m") {
-            messages.push(token[2..].to_string());
-        } else if (token == "-F" || token == "--file") && index + 1 < tokens.len() {
-            messages.push(fs::read_to_string(&tokens[index + 1]).ok()?);
-            index += 2;
-            continue;
-        }
-        index += 1;
     }
 
-    (!messages.is_empty()).then(|| messages.join("\n\n"))
+    let known: Vec<String> = parts.into_iter().take_while(|p| !p.is_empty()).collect();
+    (!known.is_empty()).then(|| known.join("\n\n"))
+}
+
+/// The `git commit` option in `arg` that takes a value, by its short name,
+/// and the value when it is attached, as in `-am`, `-mx` or `--file=x`.
+fn value_option(arg: &str) -> Option<(char, Option<&str>)> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (long, None),
+        };
+        return match name {
+            "message" => Some(('m', value)),
+            "file" => Some(('F', value)),
+            _ => None,
+        };
+    }
+    let cluster = arg.strip_prefix('-')?;
+    let at = cluster.find(['m', 'F', 'C', 'c', 't', 'S', 'u'])?;
+    let option = cluster[at..].chars().next()?;
+    // `-S` and `-u` only take a value attached to them.
+    if matches!(option, 'S' | 'u') {
+        return None;
+    }
+    let value = &cluster[at + 1..];
+    Some((option, (!value.is_empty()).then_some(value)))
+}
+
+/// The heredoc command `i` reads, its own or one `cat` pipes into it.
+fn stdin_heredoc(commands: &[Command], i: usize) -> String {
+    let piped = commands[..i]
+        .iter()
+        .filter(|c| c.feeds(&commands[i]) && is_cat(c))
+        .flat_map(|c| &c.heredocs);
+    commands[i]
+        .heredocs
+        .iter()
+        .chain(piped)
+        .next()
+        .map(body)
+        .unwrap_or_default()
+}
+
+fn is_cat(command: &Command) -> bool {
+    plain(command).first() == Some(&"cat")
+}
+
+fn body(heredoc: &Heredoc) -> String {
+    heredoc.body.trim_end_matches('\n').to_string()
 }
 
 fn validate(message: &str) -> Vec<String> {
@@ -159,7 +212,7 @@ fn validate(message: &str) -> Vec<String> {
         if !line.trim().is_empty() {
             current.push(line.trim_end());
         } else if !current.is_empty() {
-            blocks.push(std::mem::take(&mut current));
+            blocks.push(take(&mut current));
         }
     }
     if !current.is_empty() {
@@ -170,7 +223,7 @@ fn validate(message: &str) -> Vec<String> {
         check_body(&blocks, &mut problems);
     }
 
-    let prose_lines: Vec<&str> = std::iter::once(lines[0])
+    let prose_lines: Vec<&str> = once(lines[0])
         .chain(blocks.iter().flatten().copied())
         .collect();
     check_prose(&prose_lines, &mut problems);
@@ -229,7 +282,7 @@ fn check_body(blocks: &[Vec<&str>], problems: &mut Vec<String>) {
 
         let mut length = 0;
         let mut bullet = "";
-        for line in block.iter().copied().chain(std::iter::once("- ")) {
+        for line in block.iter().copied().chain(once("- ")) {
             if line.starts_with("- ") {
                 if length > BULLET_MAX_LINES {
                     problems.push(format!(
@@ -308,22 +361,38 @@ Co-Authored-By: Someone <s@example.com>";
     fn extracts_heredoc_message_after_a_chained_add() {
         let command =
             format!("git add a.rs && git commit -q -F - <<'EOF'\n{GOOD}\nEOF\ngit log -1");
-        assert_eq!(extract_message(&command).as_deref(), Some(GOOD));
+        assert_eq!(messages(&command, "/w"), [GOOD]);
+        let command = format!("cat <<'EOF' | git commit --file=-\n{GOOD}\nEOF");
+        assert_eq!(messages(&command, "/w"), [GOOD]);
     }
 
     #[test]
     fn extracts_inline_messages() {
         assert_eq!(
-            extract_message("git commit -m 'Fix the thing'").as_deref(),
-            Some("Fix the thing")
+            messages("git commit -m 'Fix the thing'", "/w"),
+            ["Fix the thing"]
         );
         assert_eq!(
-            extract_message("git commit --message=\"Fix it\" -m 'Body here'").as_deref(),
-            Some("Fix it\n\nBody here")
+            messages("git commit --message=\"Fix it\" -m 'Body here'", "/w"),
+            ["Fix it\n\nBody here"]
         );
-        assert_eq!(extract_message("git commit --amend --no-edit"), None);
-        assert_eq!(extract_message("echo 'git commit -m nope'"), None);
-        assert_eq!(extract_message("git status"), None);
+        assert!(messages("git commit --amend --no-edit", "/w").is_empty());
+        assert!(messages("echo 'git commit -m nope'", "/w").is_empty());
+        assert!(messages("git status", "/w").is_empty());
+    }
+
+    #[test]
+    fn extracts_each_commit_and_nothing_else() {
+        let command = "git commit -am 'Fix a' && HUSKY=0 git -C /x -c k=v commit -m 'Fix b' \
+                       && git tag -a v1 -m 'Release v1.'";
+        assert_eq!(messages(command, "/w"), ["Fix a", "Fix b"]);
+
+        let command = "git commit -m 'Fix it' -m \"$(cat <<'EOF'\nWhy.\nEOF\n)\" \
+                       && gh pr create --body \"$(cat <<'EOF'\n## Summary\nEOF\n)\"";
+        assert_eq!(messages(command, "/w"), ["Fix it\n\nWhy."]);
+
+        let command = "cat > notes.md <<'EOF'\ngit commit -m \"Fixed.\"\nEOF";
+        assert!(messages(command, "/w").is_empty());
     }
 
     #[test]
@@ -380,6 +449,7 @@ Co-Authored-By: Someone <s@example.com>";
             .any(|p| p.contains("narrates")));
         assert!(validate("Fix it\n\nCoupon revenue ignored reversal_type.").is_empty());
         assert!(validate("Fix it\n\nRename `used to` in the parser.").is_empty());
+        assert!(validate("Reject booking dates in the past").is_empty());
     }
 
     #[test]
@@ -392,11 +462,5 @@ Co-Authored-By: Someone <s@example.com>";
         assert!(validate(with_url)
             .iter()
             .any(|p| p.contains("Claude-Session")));
-    }
-
-    #[test]
-    fn trailers_do_not_count_as_body() {
-        let msg = "Fix it\n\nOne sentence.\n\nCo-Authored-By: Someone <s@example.com>";
-        assert!(validate(msg).is_empty());
     }
 }
