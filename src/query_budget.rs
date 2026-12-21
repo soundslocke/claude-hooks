@@ -16,35 +16,52 @@
 //!   - A Boost `database-query` that executes a SELECT without a
 //!     `MAX_EXECUTION_TIME` hint of at most 120000. SHOW, DESCRIBE and a plain
 //!     EXPLAIN do not execute the query and pass.
+//!
+//! A client counts wherever a command runs it: past wrappers such as `sudo`,
+//! inside `bash -c`, or in a container through `docker exec`. The server's
+//! limit is looked for anywhere in the line. A line the parser cannot follow
+//! passes.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::payload::Payload;
+use crate::script::{launch, plain, scripts, skip_options, tighter, Launch};
+use crate::shell::{basename, is_assignment};
 
 pub const MAX_SECONDS: f64 = 120.0;
 
-/// Command position, as in `waiter_loop`, then any `VAR=value` assignments and
-/// an optional `timeout` whose duration is captured as `secs` and `unit`.
-const PREFIX: &str = r#"(?m)(?:^|[;&|({'"`]|\b(?:do|then|else|elif)\s)\s*(?:\w+=\S*\s+)*(?:timeout\s+(?:-[ks]\s+\S+\s+|--?[\w-]+(?:=\S+)?\s+)*(?P<secs>\d+(?:\.\d+)?)(?P<unit>[smhd]?)\s+)?"#;
+/// Programs that run a command in a container with `exec` or `run`.
+const CONTAINERS: &[&str] = &["docker", "docker-compose", "podman"];
+/// Their options, past `exec` or `run`, that take the next word as their value.
+const CONTAINER_VALUES: &[&str] = &[
+    "-e",
+    "-u",
+    "-w",
+    "-v",
+    "-p",
+    "--env",
+    "--env-file",
+    "--entrypoint",
+    "--index",
+    "--name",
+    "--network",
+    "--publish",
+    "--user",
+    "--volume",
+    "--workdir",
+];
+/// Options with which `mysql` prints something and exits.
+const TRIVIAL_OPTIONS: &[&str] = &["-V", "-?", "--version", "--help"];
 
-static TINKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"{PREFIX}(?:\S*/)?php\S*\s+(?:\S*/)?artisan\s+tinker\b(?P<rest>[^\n;&|]*)"
-    ))
-    .unwrap()
-});
-static CLIENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"{PREFIX}(?:\S*/)?(?:mysql|mariadb)(?:\s|$)")).unwrap());
-static EXECUTE_FLAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|\s)--execute\b").unwrap());
 static STATEMENT_TIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)max_statement_time\s*=\s*(\d+(?:\.\d+)?)").unwrap());
 static EXECUTION_HINT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)MAX_EXECUTION_TIME\s*\(\s*(\d+)\s*\)").unwrap());
-static LEADING_COMMENTS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\s+|--[^\n]*\n|#[^\n]*\n|/\*[^!+][\s\S]*?\*/)*").unwrap());
+/// Comments, space and parentheses before a query's first word.
+static LEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[\s(]+|--[^\n]*\n|#[^\n]*\n|/\*[^!+][\s\S]*?\*/)*").unwrap());
 static FIRST_WORDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(\w+)(?:\s+(\w+))?").unwrap());
 
@@ -78,65 +95,115 @@ counts) and ask the user first. Once they approve, ask them to run it with the
 
 pub fn check(payload: &Payload) -> Option<String> {
     let command = &payload.command;
-    // Cheap substring test first; nearly every command skips the regexes.
-    let lower = command.to_ascii_lowercase();
-    if !lower.contains("tinker") && !lower.contains("mysql") && !lower.contains("mariadb") {
-        return None;
-    }
-
-    let mut timeouts: Vec<Option<f64>> = Vec::new();
-    for found in TINKER.captures_iter(command) {
-        if !EXECUTE_FLAG.is_match(&found["rest"]) {
-            return Some(format!("{REPL}\n\n{APPROVAL}"));
-        }
-        timeouts.push(seconds(&found));
-    }
-    for found in CLIENT.captures_iter(command) {
-        timeouts.push(seconds(&found));
-    }
-    if timeouts.is_empty() {
-        return None;
-    }
-
-    let client_bounded = timeouts
+    // Cheap substring test first; nearly every command skips the parse.
+    if !["tinker", "mysql", "mariadb"]
         .iter()
-        .all(|limit| limit.is_some_and(|s| s > 0.0 && s <= MAX_SECONDS));
-    if client_bounded && server_bounded(command) {
+        .any(|p| command.contains(p))
+    {
+        return None;
+    }
+
+    let mut client_bounded = true;
+    let mut queries = false;
+    for script in scripts(command, &payload.cwd).ok()? {
+        for command in &script.commands {
+            let words = plain(command);
+            // A client kept in a variable, as in `M="mysql -u x"; $M -e ...`.
+            let held = words
+                .iter()
+                .filter(|w| is_assignment(w))
+                .filter_map(|w| w.split_once('='))
+                .map(|(_, value)| value.split_whitespace().collect::<Vec<_>>())
+                .filter(|value| value.len() > 1);
+            for words in held.chain([words.clone()]) {
+                let Some(run) = launch(&words).and_then(in_container) else {
+                    continue;
+                };
+                match client(&run) {
+                    Some(Client::Repl) => return Some(format!("{REPL}\n\n{APPROVAL}")),
+                    Some(Client::Query) => {
+                        queries = true;
+                        client_bounded &= tighter(script.timeout, run.timeout)
+                            .is_some_and(|s| s > 0.0 && s <= MAX_SECONDS);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    if !queries || (client_bounded && server_bounded(command)) {
         return None;
     }
     Some(format!("{UNBOUNDED}\n\n{APPROVAL}"))
 }
 
-/// The Boost `database-query` MCP tool, which takes raw SQL.
+/// The program `run` starts in a container, past the container's or service's
+/// name, or `run` itself when it is not a container tool. None when it starts
+/// none it names.
+fn in_container(run: Launch) -> Option<Launch> {
+    if !CONTAINERS.contains(&run.name) {
+        return Some(run);
+    }
+    let verb = run.args.iter().position(|a| matches!(*a, "exec" | "run"))?;
+    let container = skip_options(run.args, verb + 1, CONTAINER_VALUES);
+    let inner = launch(run.args.get(container + 1..)?)?;
+    Some(Launch {
+        timeout: tighter(run.timeout, inner.timeout),
+        ..inner
+    })
+}
+
+/// A run of a database client.
+enum Client {
+    /// Tinker with no `--execute`.
+    Repl,
+    Query,
+}
+
+fn client(run: &Launch) -> Option<Client> {
+    if matches!(run.name, "mysql" | "mariadb") {
+        let trivial = run.args.iter().any(|a| TRIVIAL_OPTIONS.contains(a));
+        return (!trivial).then_some(Client::Query);
+    }
+    if !run.name.starts_with("php") {
+        return None;
+    }
+    let script = skip_options(run.args, 0, &["-c", "-d"]);
+    let (artisan, args) = run.args.get(script..)?.split_first()?;
+    if basename(artisan) != "artisan" || args.first() != Some(&"tinker") {
+        return None;
+    }
+    let executes = args
+        .iter()
+        .any(|a| *a == "--execute" || a.starts_with("--execute="));
+    Some(if executes {
+        Client::Query
+    } else {
+        Client::Repl
+    })
+}
+
+/// The Boost `database-query` MCP tool, which takes raw SQL. A query whose
+/// first word cannot be read is taken to execute.
 pub fn check_mcp_query(payload: &Payload) -> Option<String> {
-    let sql = LEADING_COMMENTS.replace(&payload.query, "");
-    let words = FIRST_WORDS.captures(&sql)?;
-    let first = words[1].to_ascii_uppercase();
-    let second = words
-        .get(2)
-        .map(|w| w.as_str().to_ascii_uppercase())
-        .unwrap_or_default();
-    let executes = match first.as_str() {
+    let sql = LEADING.replace(&payload.query, "");
+    if sql.is_empty() {
+        return None;
+    }
+    let words = FIRST_WORDS.captures(&sql);
+    let word = |i: usize| {
+        let found = words.as_ref().and_then(|w| w.get(i));
+        found.map_or_else(String::new, |w| w.as_str().to_ascii_uppercase())
+    };
+    let executes = match word(1).as_str() {
         "SHOW" | "DESCRIBE" | "DESC" => false,
-        "EXPLAIN" => second == "ANALYZE",
+        "EXPLAIN" => word(2) == "ANALYZE",
         _ => true,
     };
     if !executes || hint_bounded(&sql) {
         return None;
     }
     Some(format!("{UNBOUNDED_MCP}\n\n{APPROVAL}"))
-}
-
-/// The `timeout` duration in seconds, None when the command has no timeout.
-fn seconds(found: &regex::Captures) -> Option<f64> {
-    let value: f64 = found.name("secs")?.as_str().parse().ok()?;
-    let scale = match found.name("unit").map_or("", |u| u.as_str()) {
-        "m" => 60.0,
-        "h" => 3_600.0,
-        "d" => 86_400.0,
-        _ => 1.0,
-    };
-    Some(value * scale)
 }
 
 /// Every server-side limit in the command is within budget, and there is one.
@@ -205,6 +272,15 @@ mod tests {
     }
 
     #[test]
+    fn finds_tinker_past_php_options_and_containers() {
+        let run = "artisan tinker --execute 'DB::select(\"SELECT 1\");'";
+        assert!(bash(&format!("php -d memory_limit=-1 {run}")).is_some());
+        assert!(bash(&format!("docker compose exec app php {run}")).is_some());
+        let joined = BOUNDED_TINKER.replace(" --execute", " \\\n  --execute");
+        assert!(bash(&joined).is_none());
+    }
+
+    #[test]
     fn denies_tinker_missing_either_bound() {
         assert!(bash(
             r#"php artisan tinker --execute 'DB::statement("SET SESSION max_statement_time=120");'"#
@@ -232,7 +308,18 @@ mod tests {
 
     #[test]
     fn covers_the_mysql_client() {
-        assert!(bash("mysql -e 'SELECT COUNT(*) FROM orders' app").is_some());
+        for command in [
+            "mysql -e 'SELECT COUNT(*) FROM orders' app",
+            "sudo mysql -e 'SELECT 1'",
+            "env X=1 mysql -e 'SELECT 1'",
+            "if mysql -e 'SELECT 1'; then echo up; fi",
+            "bash -c \"mysql -e 'SELECT 1'\"",
+            "M='mysql -u x'; $M -e 'SELECT 1'",
+            "docker exec -i db mysql -e 'SELECT 1'",
+            "docker compose -f a.yml exec -T -u root db mysql -e 'SELECT 1'",
+        ] {
+            assert!(bash(command).is_some(), "{command}");
+        }
         assert!(bash(
             "timeout 120 mariadb --init-command='SET SESSION max_statement_time=120' -e 'SELECT 1'"
         )
@@ -245,6 +332,11 @@ mod tests {
         assert!(bash("mysqldump --no-data app > schema.sql").is_none());
         assert!(bash("php artisan config:show database.connections.mysql").is_none());
         assert!(bash("grep -rn tinker docs/").is_none());
+        assert!(bash("rg -n \"php artisan tinker\" docs").is_none());
+        assert!(bash("git commit -m \"mysql client: bound queries\"").is_none());
+        assert!(bash("cat > README.md <<'EOF'\nmysql -u root\nEOF").is_none());
+        assert!(bash("mysql --version").is_none());
+        assert!(bash("docker run --name mysql -d mysql:8").is_none());
     }
 
     #[test]
@@ -252,6 +344,8 @@ mod tests {
         assert!(mcp("SELECT COUNT(*) FROM orders").is_some());
         assert!(mcp("WITH x AS (SELECT 1) SELECT * FROM x").is_some());
         assert!(mcp("EXPLAIN ANALYZE SELECT * FROM orders").is_some());
+        assert!(mcp("(SELECT 1) UNION (SELECT 2)").is_some());
+        assert!(mcp("/*+ x */ SELECT 1").is_some());
         assert!(mcp("SELECT /*+ MAX_EXECUTION_TIME(300000) */ 1").is_some());
         assert!(mcp("SELECT /*+ MAX_EXECUTION_TIME(120000) */ COUNT(*) FROM orders").is_none());
         assert!(mcp("-- note\nSELECT /*+ MAX_EXECUTION_TIME(5000) */ 1").is_none());
