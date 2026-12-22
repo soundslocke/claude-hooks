@@ -143,8 +143,12 @@ fn descends_from(mut pid: u32, ancestor: u32, processes: &HashMap<u32, Stat>) ->
 }
 
 /// Whether a process is a file search, by its name, the name it was started
-/// under, and its command line.
+/// under, and its command line. One told to flush each line is filtering a
+/// live stream, and is meant to wait.
 fn is_search(comm: &str, command: &str) -> bool {
+    if command.contains("--line-buffered") {
+        return false;
+    }
     let mut words = command.split(' ');
     let started_as = words.next().map_or("", basename);
     SEARCHERS.contains(&comm)
