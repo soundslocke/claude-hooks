@@ -464,7 +464,8 @@ fn follows_tmp(command: &str) -> bool {
                 .map(|word| word.trim_matches(['\'', '"']))
                 .collect();
             let watches_tmp = words.iter().enumerate().any(|(index, word)| {
-                let written = index > 0 && words[index - 1].ends_with('>');
+                let written = index > 0 && words[index - 1].ends_with('>')
+                    || word.trim_start_matches(char::is_numeric).starts_with('>');
                 !written && (is_tmp(word) || vars.iter().any(|var| expands(word, var)))
             });
             watches_tmp
