@@ -16,7 +16,7 @@ use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
 use crate::payload::Payload;
-use crate::script::{launch, locate, plain, scripts};
+use crate::script::{launch, locate, plain, scripts, takes_next};
 
 /// The subcommands that can set an upstream or change the current branch.
 const SUBCOMMANDS: &[&str] = &["checkout", "switch", "branch", "push", "worktree"];
@@ -167,13 +167,19 @@ fn find_git_dir(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether `branch` is a branch's name, rather than a commit reached from one,
+/// as in `main~1`, or a name known only at runtime.
+fn is_known(branch: &str) -> bool {
+    !branch.is_empty() && !branch.contains(['~', '^', '$']) && !branch.contains("@{")
+}
+
 fn split_remote_ref<'a>(
     reference: &'a str,
     remotes: &HashSet<String>,
 ) -> Option<(&'a str, &'a str)> {
     let reference = reference.strip_prefix("refs/remotes/").unwrap_or(reference);
     let (remote, branch) = reference.split_once('/')?;
-    (remotes.contains(remote) && !branch.is_empty()).then_some((remote, branch))
+    (remotes.contains(remote) && is_known(branch)).then_some((remote, branch))
 }
 
 /// What is wrong with each git command in `command`. `repos` holds the
@@ -245,7 +251,7 @@ fn created<'a>(git: &Git<'a>) -> Option<Created<'a>> {
     while let Some(arg) = args.next() {
         if arg == "--no-track" {
             no_track = true;
-        } else if flags.contains(&arg) {
+        } else if takes_next(arg, flags) {
             named = args.next().map(|name| (arg, name));
         } else if !arg.starts_with('-') {
             positional.push(arg);
@@ -357,7 +363,7 @@ fn check_push(args: &[&str], repo: &Repo) -> Option<String> {
             src
         };
         let dst = dst.unwrap_or(src);
-        if dst != src {
+        if dst != src && is_known(dst) && is_known(src) {
             return Some(format!(
                 "`push -u` would make `{local}` track {remote}/{dst}. Push a branch to\n  \
                  its own name: git push -u {remote} {local}"
