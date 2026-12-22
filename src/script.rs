@@ -40,10 +40,22 @@ const WRAPPERS: &[(&str, &[&str])] = &[
             "-p",
             "-u",
             "-E",
+            "-H",
+            "-M",
             "--property",
             "--unit",
-            "--slice",
             "--setenv",
+            "--host",
+            "--machine",
+            "--slice",
+            "--description",
+            "--service-type",
+            "--uid",
+            "--gid",
+            "--nice",
+            "--working-directory",
+            "--on-active",
+            "--on-calendar",
         ],
     ),
     ("nohup", &[]),
@@ -70,7 +82,8 @@ pub struct Script {
 /// `text` as a script, then every command string a shell in it runs.
 pub fn scripts(text: &str, cwd: &str) -> Result<Vec<Script>, Unlexable> {
     let mut found = Vec::new();
-    collect(text, Path::new(cwd), None, false, 0, &mut found)?;
+    let vars = HashMap::new();
+    collect(text, Path::new(cwd), None, false, vars, 0, &mut found)?;
     Ok(found)
 }
 
@@ -79,11 +92,12 @@ fn collect(
     cwd: &Path,
     timeout: Option<f64>,
     fed: bool,
+    mut vars: HashMap<String, String>,
     depth: usize,
     found: &mut Vec<Script>,
 ) -> Result<(), Unlexable> {
     let mut commands = lex(text)?;
-    fill_in(&mut commands);
+    fill_in(&mut commands, &mut vars);
     let dirs = directories(&commands, cwd);
     let mut inner = Vec::new();
     if depth < MAX_DEPTH {
@@ -109,7 +123,7 @@ fn collect(
         unread: Vec::new(),
     });
     for (line, dir, timeout, fed) in inner {
-        if collect(&line, &dir, timeout, fed, depth + 1, found).is_err() {
+        if collect(&line, &dir, timeout, fed, vars.clone(), depth + 1, found).is_err() {
             found[at].unread.push(plain_text(&line, &dir));
         }
     }
@@ -117,23 +131,34 @@ fn collect(
 }
 
 /// Replaces each variable the line itself gives a plain value, as in
-/// `S=/tmp/x; cd $S`, by that value. One set to a command's output, or by a
-/// loop, stays as written.
-fn fill_in(commands: &mut [Command]) {
-    let mut vars: HashMap<String, String> = HashMap::new();
+/// `S=/tmp/x; cd $S`, by that value. One set to a command's output, by a loop
+/// or by `read`, stays as written. `vars` holds those set around the line,
+/// and gains the ones it sets.
+fn fill_in(commands: &mut [Command], vars: &mut HashMap<String, String>) {
     for command in commands {
         let words = plain(command);
         let sets = words.iter().all(|w| is_assignment(w))
             || matches!(words[0], "export" | "local" | "declare" | "readonly");
-        if let ["for", var, ..] = words[..] {
-            vars.remove(var);
+        match launch(&words) {
+            Some(run) if run.name == "for" => {
+                vars.remove(run.args.first().copied().unwrap_or_default());
+            }
+            Some(run) if matches!(run.name, "read" | "unset") => {
+                vars.retain(|name, _| !run.args.contains(&name.as_str()));
+            }
+            _ => {}
         }
         let mut filled: Vec<Word> = Vec::with_capacity(command.words.len());
         for mut word in command.words.drain(..) {
-            if !vars.is_empty() && word.text.contains('$') && !word.raw.starts_with('\'') {
-                word.text = expand(&word.text, &vars);
-                // Unquoted and alone, its value is split into words.
-                if word.raw.starts_with('$') && word.text.contains(char::is_whitespace) {
+            // Quoted or escaped, a `$` is only text. One in a string another
+            // shell runs is filled in when that string is read.
+            let single = word.raw.starts_with('\'') && word.raw.matches('\'').count() == 2;
+            let literal = single || word.raw.starts_with("$'") || word.raw.contains("\\$");
+            if !vars.is_empty() && word.text.contains('$') && !literal {
+                word.text = expand(&word.text, vars);
+                // Unquoted, its value is split into words.
+                let bare = word.raw.starts_with('$') && !word.raw.contains(['"', '\'']);
+                if bare && word.text.contains(char::is_whitespace) {
                     let parts = word.text.split_whitespace().map(|part| Word {
                         text: part.to_string(),
                         ..word.clone()
@@ -143,14 +168,20 @@ fn fill_in(commands: &mut [Command]) {
                 }
             }
             if let Some(name) = assigned(&word.text).filter(|_| sets) {
-                match word.text[name.len()..].strip_prefix('=') {
-                    Some(value) if !word.partial => {
-                        vars.insert(name.to_string(), value.to_string());
-                    }
-                    _ => {
-                        vars.remove(name);
-                    }
-                }
+                let set = &word.text[name.len()..];
+                let value = match (set.strip_prefix("+="), vars.get(name)) {
+                    (Some(more), Some(value)) => Some(format!("{value}{more}")),
+                    _ => set.strip_prefix('=').map(str::to_string),
+                };
+                // A command line known only in part still names its program.
+                let known = |value: &String| {
+                    let program = value.split(char::is_whitespace).next();
+                    !word.partial || program.is_some_and(|p| !p.is_empty() && p != value)
+                };
+                match value.filter(known) {
+                    Some(value) => vars.insert(name.to_string(), value),
+                    None => vars.remove(name),
+                };
             }
             filled.push(word);
         }

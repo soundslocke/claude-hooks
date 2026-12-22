@@ -586,7 +586,7 @@ impl<'s> Flattener<'s> {
             out.push_str(&unescape(&self.source[at..child.start_byte()], quoting));
             if child.is_named() {
                 out.push_str(&self.cook(child, host));
-            } else if !(string && matches!(child.kind(), "\"" | "$\"")) {
+            } else if !(string && child.kind() == "\"" || node.kind() == "translated_string") {
                 out.push_str(&unescape(self.text(child), quoting));
             }
             at = child.end_byte();
