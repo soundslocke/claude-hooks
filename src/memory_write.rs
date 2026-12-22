@@ -216,6 +216,8 @@ fn names_memory(text: &str, dir: &Path, vars: &[String]) -> bool {
     let holds = |text: &str| MEMORY_PATH.is_match(text) || vars.iter().any(|v| expands(text, v));
     // An option, a descriptor as in `2>&1`, and an empty word are no paths.
     let path = !text.starts_with('-') && !text.chars().all(|c| c.is_ascii_digit());
+    // Outside memory, a bare `memory` is more likely a search pattern.
+    let path = path && (text.contains('/') || holds(&dir.to_string_lossy()));
     holds(text) || (path && holds(&locate(text, dir).to_string_lossy()))
 }
 
