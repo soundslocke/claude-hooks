@@ -157,19 +157,26 @@ fn value_option(arg: &str) -> Option<(char, Option<&str>)> {
     Some((option, (!value.is_empty()).then_some(value)))
 }
 
-/// What `file` holds when command `i` reads it: the heredoc `cat` last writes
+/// What `file` holds when command `i` reads it: the heredoc `cat` writes
 /// there earlier on the line, or else what is on disk. Empty when another
-/// program writes it, since that text is not known.
+/// program writes it, or more than one command does, since the text is then
+/// not known.
 fn message_file(script: &Script, i: usize, file: &Path) -> String {
-    let writer = (0..i).rev().find(|&j| {
-        let mut words = script.commands[j].words.iter();
-        words.any(|w| w.redirect && !w.input && locate(&w.text, &script.dirs[j]) == file)
-    });
-    let Some(writer) = writer.map(|j| &script.commands[j]) else {
-        return read_to_string(file).unwrap_or_default();
+    let writes = |command: &Command, dir: &Path| {
+        let mut words = command.words.iter();
+        words.any(|w| w.redirect && !w.input && locate(&w.text, dir) == file)
     };
-    let written = writer.heredocs.first().filter(|_| is_cat(writer));
-    written.map(body).unwrap_or_default()
+    let writers: Vec<&Command> = script.commands[..i]
+        .iter()
+        .zip(&script.dirs)
+        .filter(|(command, dir)| writes(command, dir))
+        .map(|(command, _)| command)
+        .collect();
+    match writers[..] {
+        [] => read_to_string(file).unwrap_or_default(),
+        [writer] if is_cat(writer) => writer.heredocs.first().map(body).unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 /// The heredoc command `i` reads, its own or one `cat` pipes into it.
