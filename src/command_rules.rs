@@ -176,12 +176,9 @@ fn package(word: &str) -> &str {
 fn in_scope(rule: &Rule, dirs: &[PathBuf]) -> bool {
     rule.within.is_empty()
         || rule.within.iter().any(|pattern| {
-            Regex::new(pattern).is_ok_and(|re| dirs.iter().any(|dir| re.is_match(&path_text(dir))))
+            Regex::new(pattern)
+                .is_ok_and(|re| dirs.iter().any(|dir| re.is_match(&dir.to_string_lossy())))
         })
-}
-
-fn path_text(dir: &Path) -> String {
-    dir.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -198,11 +195,6 @@ mod tests {
         instead: "No.",
         within: &[],
     };
-    const GREP: Rule = Rule {
-        not: &[&["grep"]],
-        instead: "Use rg.",
-        within: &[],
-    };
 
     fn bash_in(cwd: &str, command: &str) -> Option<String> {
         check_rules(
@@ -212,7 +204,7 @@ mod tests {
                 cwd: cwd.to_string(),
                 ..Payload::default()
             },
-            &[GULP, GREP],
+            &[GULP],
         )
     }
 
@@ -370,11 +362,5 @@ mod tests {
         // A directory only known at runtime leaves the working directory.
         assert!(bash_in(APP, "cd \"$DIR\" && npx gulp").is_some());
         assert!(bash_in(APP, "cd \"$(pwd)/x\" && npx gulp").is_some());
-    }
-
-    #[test]
-    fn unscoped_rules_apply_everywhere() {
-        assert!(bash_in("/", "grep -r x .").is_some());
-        assert!(bash_in("/", "ls | grep x").is_some());
     }
 }

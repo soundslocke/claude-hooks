@@ -19,7 +19,7 @@ use serde_json::{from_slice, Value};
 
 use crate::payload::Payload;
 use crate::script::{launch, locate, plain, scripts};
-use crate::shell::basename;
+use crate::shell::{basename, unversioned};
 
 /// Drifted packages listed in the reason before the rest are summarized.
 const SHOWN: usize = 5;
@@ -78,7 +78,7 @@ pub fn check(payload: &Payload) -> Option<String> {
 fn runner_base(run: &[&str], dir: &Path) -> Option<PathBuf> {
     let (program, args) = run.split_first()?;
     let name = basename(program);
-    if name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') == "php" {
+    if unversioned(name) == "php" {
         return runner_base(past_options(args), dir);
     }
     match name {
