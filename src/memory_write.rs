@@ -25,8 +25,8 @@ use regex::Regex;
 use serde_json::{from_str, Value};
 
 use crate::payload::Payload;
-use crate::script::{launch, locate, plain, scripts, Script};
-use crate::shell::{basename, is_assignment};
+use crate::script::{expands, launch, locate, plain, scripts, Script};
+use crate::shell::{basename, is_assignment, unversioned};
 
 /// Programs that write to the paths they are given.
 const WRITERS: &[&str] = &[
@@ -74,16 +74,21 @@ pub fn check(payload: &Payload) -> Option<String> {
 }
 
 pub fn check_bash(payload: &Payload) -> Option<String> {
-    if !MEMORY_PATH.is_match(&payload.command) || !writes_memory(&payload.command, &payload.cwd) {
+    // The two parts of a memory path may stand apart, as after a `cd`.
+    let named = [".claude/projects/", "memory"]
+        .iter()
+        .all(|part| payload.command.contains(part));
+    if !named || !writes_memory(&payload.command, &payload.cwd) {
         return None;
     }
     refuse_unless_asked(payload)
 }
 
-/// Whether a line that names a memory directory writes to one.
+/// Whether a line that could name a memory directory writes to one.
 fn writes_memory(line: &str, cwd: &str) -> bool {
     let Ok(found) = scripts(line, cwd) else {
-        return WRITE_HINT.is_match(&HARMLESS_REDIRECT.replace_all(line, ""));
+        return MEMORY_PATH.is_match(line)
+            && WRITE_HINT.is_match(&HARMLESS_REDIRECT.replace_all(line, ""));
     };
     let mut vars: Vec<String> = Vec::new();
     for script in &found {
@@ -190,7 +195,7 @@ fn can_write(name: &str, args: &[&str]) -> bool {
 /// Whether `name` is an interpreter, with or without a version as in
 /// `python3`.
 fn is_interpreter(name: &str) -> bool {
-    INTERPRETERS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+    INTERPRETERS.contains(&unversioned(name))
 }
 
 /// Whether a `sed` argument edits files in place: `-i`, `-i.bak`, a cluster
@@ -212,18 +217,6 @@ fn names_memory(text: &str, dir: &Path, vars: &[String]) -> bool {
     // An option, a descriptor as in `2>&1`, and an empty word are no paths.
     let path = !text.starts_with('-') && !text.chars().all(|c| c.is_ascii_digit());
     holds(text) || (path && holds(&locate(text, dir).to_string_lossy()))
-}
-
-/// Whether `text` expands the variable `name`.
-fn expands(text: &str, name: &str) -> bool {
-    text.split('$').skip(1).any(|rest| {
-        rest.strip_prefix('{')
-            .unwrap_or(rest)
-            .strip_prefix(name)
-            .is_some_and(|after| {
-                !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
-    })
 }
 
 fn refuse_unless_asked(payload: &Payload) -> Option<String> {
