@@ -178,7 +178,9 @@ fn fill_in(commands: &mut [Command], vars: &mut HashMap<String, String>) {
                     let program = value.split(char::is_whitespace).next();
                     !word.partial || program.is_some_and(|p| !p.is_empty() && p != value)
                 };
-                match value.filter(known) {
+                // A `$` of its own stands for the part not known.
+                let rest = if word.partial { " $" } else { "" };
+                match value.filter(known).map(|value| value + rest) {
                     Some(value) => vars.insert(name.to_string(), value),
                     None => vars.remove(name),
                 };

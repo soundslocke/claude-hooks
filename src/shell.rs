@@ -218,7 +218,7 @@ impl<'s> Flattener<'s> {
     fn push_word(&mut self, command: usize, node: Node, text: String, redirect: bool) {
         let line = self.line(node);
         let source = self.text(node);
-        let partial = source.contains("$(") || source.contains('`');
+        let partial = source.contains(['(', '`']) && holds_substitution(node);
         let written =
             is_word(node.kind()) || matches!(node.kind(), "command_name" | "variable_assignment");
         self.commands[command].words.push(Word {
@@ -609,6 +609,12 @@ fn named(node: Node<'_>) -> Vec<Node<'_>> {
     node.named_children(&mut cursor)
         .filter(|child| child.kind() != "comment")
         .collect()
+}
+
+/// Whether a substitution runs anywhere in `node`.
+fn holds_substitution(node: Node) -> bool {
+    let is_one = |kind: &str| matches!(kind, "command_substitution" | "process_substitution");
+    is_one(node.kind()) || named(node).into_iter().any(holds_substitution)
 }
 
 fn is_redirect(kind: &str) -> bool {
