@@ -40,7 +40,7 @@ const XARGS_VALUES: &[&str] = &["-I", "-n", "-P", "-L", "-d", "-s", "-a", "-E"];
 const EXEC_OPTIONS: &[&str] = &["-exec", "-execdir", "-x", "-X", "--exec", "--exec-batch"];
 
 static MEMORY_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\.claude/projects/[^/\s'\x22]+/memory(?:/|\b)").unwrap());
+    LazyLock::new(|| Regex::new(r"\.claude/projects/[^/\s'\x22]+/memory(?:[^\w.-]|$)").unwrap());
 
 /// Anything that could write, for a line that does not parse.
 static WRITE_HINT: LazyLock<Regex> = LazyLock::new(|| {
