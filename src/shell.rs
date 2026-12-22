@@ -84,7 +84,7 @@ pub struct Unlexable;
 
 /// The simple commands in `text`. A command's `host` indexes this list.
 pub fn lex(text: &str) -> Result<Vec<Command>, Unlexable> {
-    let (mut source, joins) = join_lines(text);
+    let (mut source, joins) = join_lines(&clear_delimiters(text));
     let mut parser = Parser::new();
     parser
         .set_language(&LANGUAGE.into())
@@ -139,6 +139,44 @@ static OPENER: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+
+/// `text` with each heredoc delimiter that also starts a line of its body made
+/// longer until none does. The grammar ends a heredoc at any line that starts
+/// with the delimiter, so `<<E` would stop at `ES modules`, where bash wants a
+/// line of `E` alone.
+fn clear_delimiters(text: &str) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let opener = OPENER.captures(&lines[at]).and_then(|c| c.get(3));
+        let Some((name, range)) = opener.map(|m| (m.as_str().to_string(), m.range())) else {
+            at += 1;
+            continue;
+        };
+        let body = at + 1;
+        let Some(length) = lines[body..]
+            .iter()
+            .position(|line| line.trim_start_matches('\t') == name)
+        else {
+            at += 1;
+            continue;
+        };
+        let end = body + length;
+        let mut longer = name.clone();
+        while lines[body..end]
+            .iter()
+            .any(|line| line.trim_start().starts_with(&longer))
+        {
+            longer.push('_');
+        }
+        if longer != name {
+            lines[at].replace_range(range, &longer);
+            lines[end] = lines[end].replace(&name, &longer);
+        }
+        at = end + 1;
+    }
+    lines.join("\n")
+}
 
 /// `text` with the two things the grammar cannot read after a heredoc opener
 /// moved, which changes nothing about what runs: a redirect, as in
@@ -808,6 +846,14 @@ mod tests {
             .map(|d| (d.body.as_str(), d.expands))
             .collect();
         assert_eq!(docs, [("ssh $(h)\n", false), ("\tls\n", true)]);
+    }
+
+    #[test]
+    fn ends_a_heredoc_only_at_its_delimiter() {
+        let text = "cat > b <<'E'\nES modules\nE_x isn't it\nE\nls";
+        assert_eq!(shape(text), ["cat >b", "ls"]);
+        let commands = lex(text).unwrap();
+        assert_eq!(commands[0].heredocs[0].body, "ES modules\nE_x isn't it\n");
     }
 
     #[test]

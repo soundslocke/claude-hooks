@@ -400,6 +400,10 @@ mod tests {
             format!("echo plan > /tmp/plan.md; rg -l x {dir}"),
             format!("S=/tmp/s; cat > $S/plan.md <<'E'\nplan\nE\nrg -l x {dir}"),
             format!("cd {dir} && rg -n x . 2>&1 | head"),
+            // A brief for a subagent that names the memory index.
+            format!(
+                "cat > b.md <<'E'\nES modules\nthe repo's {dir}/MEMORY.md\nE\nsed -i 's/a/b/' b.md"
+            ),
             "echo hi > /tmp/x".to_string(),
         ] {
             assert!(!writes_memory(&line, "/w"), "{line}");
