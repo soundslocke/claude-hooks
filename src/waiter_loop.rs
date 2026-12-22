@@ -28,7 +28,8 @@ use regex::{Match, Regex};
 
 use crate::payload::Payload;
 use crate::remote_access::data_texts;
-use crate::shell::lex;
+use crate::script::{expands, seconds};
+use crate::shell::{basename, lex};
 
 /// Longest a counted `for` loop may spend sleeping while it probes a port or
 /// an endpoint. A condition that has not come true in five minutes will not.
@@ -51,9 +52,8 @@ static READ: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[\s!])read\s")
 
 /// `sleep`, `/bin/sleep`, `usleep`, and `time.sleep(` in an inline script.
 static SLEEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[^\w-])u?sleep\b").unwrap());
-static SLEEP_SECONDS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^\w-])sleep\s+(\d+(?:\.\d+)?)([smhd]?)(?:\s|;|$)").unwrap()
-});
+static SLEEP_SECONDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[^\w-])sleep\s+(\d+(?:\.\d+)?[smhd]?)(?:\s|;|$)").unwrap());
 
 static SEQ: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bseq\s+(?:-\S+\s+)*(-?\d+)(?:\s+(-?\d+))?(?:\s+(-?\d+))?").unwrap()
@@ -182,10 +182,7 @@ fn without_data(command: &str) -> String {
         if text.ends_with('\n') {
             code = code.replace(&format!("\n{text}"), "\n");
         } else {
-            for quote in ['\'', '"'] {
-                let quoted = format!("{quote}{text}{quote}");
-                code = code.replace(&quoted, &format!("{quote}{quote}"));
-            }
+            code = code.replace(text, "''");
         }
     }
     code
@@ -444,21 +441,21 @@ fn iterations(header: &str) -> Option<u64> {
 
 /// Seconds the first literal `sleep` in a body waits.
 fn sleep_seconds(body: &str) -> Option<f64> {
-    let c = SLEEP_SECONDS.captures(body)?;
-    let value: f64 = c[1].parse().ok()?;
-    let unit = match &c[2] {
-        "m" => 60.0,
-        "h" => 3600.0,
-        "d" => 86400.0,
-        _ => 1.0,
-    };
-    Some(value * unit)
+    seconds(&SLEEP_SECONDS.captures(body)?[1])
 }
 
 /// A follow (`tail -f`, `tailf`, `inotifywait`, `less +F`) of a path under
 /// /tmp, wherever it sits in a command: behind `timeout` or `sudo`, in a
 /// subshell, or with the path quoted.
 fn follows_tmp(command: &str) -> bool {
+    let is_tmp = |path: &str| TMP_PREFIXES.iter().any(|prefix| path.starts_with(prefix));
+    // Variables the line gives such a path.
+    let vars: Vec<&str> = command
+        .split([' ', '\n', ';', '&'])
+        .filter_map(|word| word.split_once('='))
+        .filter(|(_, value)| is_tmp(value.trim_start_matches(['\'', '"'])))
+        .map(|(name, _)| name)
+        .collect();
     command
         .split(['\n', ';', '|', '&', '(', ')', '`'])
         .any(|segment| {
@@ -468,12 +465,12 @@ fn follows_tmp(command: &str) -> bool {
                 .collect();
             let watches_tmp = words.iter().enumerate().any(|(index, word)| {
                 let written = index > 0 && words[index - 1].ends_with('>');
-                !written && TMP_PREFIXES.iter().any(|prefix| word.starts_with(prefix))
+                !written && (is_tmp(word) || vars.iter().any(|var| expands(word, var)))
             });
             watches_tmp
                 && words.iter().enumerate().any(|(index, word)| {
                     let rest = &words[index + 1..];
-                    match word.rsplit('/').next().unwrap_or(word) {
+                    match basename(word) {
                         "tail" => rest.iter().any(|word| is_follow_flag(word)),
                         "less" => rest.contains(&"+F"),
                         "tailf" | "inotifywait" => true,

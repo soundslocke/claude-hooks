@@ -1,6 +1,7 @@
 //! What a command line runs once `bash -c` strings, wrappers and `cd` are
 //! followed: the part of reading a command that the guards share.
 
+use std::collections::HashMap;
 use std::env::var;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -8,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::remote_access::{only_reads, program_index, KEYWORDS};
-use crate::shell::{basename, is_assignment, lex, unquote, Command, Unlexable};
+use crate::shell::{assigned, basename, is_assignment, lex, unquote, Command, Unlexable, Word};
 
 /// Shells, whose input, heredocs and `-c` strings are commands. `su` hands
 /// its own to one.
@@ -33,6 +34,18 @@ const WRAPPERS: &[(&str, &[&str])] = &[
     ("time", &["-f", "-o", "--format", "--output"]),
     ("timeout", &["-k", "-s", "--kill-after", "--signal"]),
     ("command", &[]),
+    (
+        "systemd-run",
+        &[
+            "-p",
+            "-u",
+            "-E",
+            "--property",
+            "--unit",
+            "--slice",
+            "--setenv",
+        ],
+    ),
     ("nohup", &[]),
     ("setsid", &[]),
     ("exec", &["-a"]),
@@ -69,7 +82,8 @@ fn collect(
     depth: usize,
     found: &mut Vec<Script>,
 ) -> Result<(), Unlexable> {
-    let commands = lex(text)?;
+    let mut commands = lex(text)?;
+    fill_in(&mut commands);
     let dirs = directories(&commands, cwd);
     let mut inner = Vec::new();
     if depth < MAX_DEPTH {
@@ -100,6 +114,78 @@ fn collect(
         }
     }
     Ok(())
+}
+
+/// Replaces each variable the line itself gives a plain value, as in
+/// `S=/tmp/x; cd $S`, by that value. One set to a command's output, or by a
+/// loop, stays as written.
+fn fill_in(commands: &mut [Command]) {
+    let mut vars: HashMap<String, String> = HashMap::new();
+    for command in commands {
+        let words = plain(command);
+        let sets = words.iter().all(|w| is_assignment(w))
+            || matches!(words[0], "export" | "local" | "declare" | "readonly");
+        if let ["for", var, ..] = words[..] {
+            vars.remove(var);
+        }
+        let mut filled: Vec<Word> = Vec::with_capacity(command.words.len());
+        for mut word in command.words.drain(..) {
+            if !vars.is_empty() && word.text.contains('$') && !word.raw.starts_with('\'') {
+                word.text = expand(&word.text, &vars);
+                // Unquoted and alone, its value is split into words.
+                if word.raw.starts_with('$') && word.text.contains(char::is_whitespace) {
+                    let parts = word.text.split_whitespace().map(|part| Word {
+                        text: part.to_string(),
+                        ..word.clone()
+                    });
+                    filled.extend(parts);
+                    continue;
+                }
+            }
+            if let Some(name) = assigned(&word.text).filter(|_| sets) {
+                match word.text[name.len()..].strip_prefix('=') {
+                    Some(value) if !word.partial => {
+                        vars.insert(name.to_string(), value.to_string());
+                    }
+                    _ => {
+                        vars.remove(name);
+                    }
+                }
+            }
+            filled.push(word);
+        }
+        command.words = filled;
+    }
+}
+
+/// `text` with each `$name` and `${name}` in `vars` replaced by its value.
+fn expand(text: &str, vars: &HashMap<String, String>) -> String {
+    let mut parts = text.split('$');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let braced = part.strip_prefix('{').and_then(|p| p.split_once('}'));
+        let (name, rest) = braced.unwrap_or_else(|| {
+            let end = part.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            part.split_at(end.unwrap_or(part.len()))
+        });
+        match vars.get(name) {
+            Some(value) => out.extend([value, rest]),
+            None => out.extend(["$", part]),
+        }
+    }
+    out
+}
+
+/// Whether `text` expands the variable `name`.
+pub fn expands(text: &str, name: &str) -> bool {
+    text.split('$').skip(1).any(|rest| {
+        rest.strip_prefix('{')
+            .unwrap_or(rest)
+            .strip_prefix(name)
+            .is_some_and(|after| {
+                !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+    })
 }
 
 /// A line the lexer cannot follow, read as plain text.

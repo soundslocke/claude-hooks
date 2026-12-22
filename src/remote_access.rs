@@ -34,9 +34,9 @@ use regex::Regex;
 
 use crate::payload::Payload;
 use crate::script::{
-    launch, locate, plain, plain_text, scripts, seconds, takes_next, value_options,
+    launch, locate, plain, plain_text, scripts, seconds, takes_next, value_options, SHELLS,
 };
-use crate::shell::{assigned, basename, lex, unquote, Command, Heredoc, Word};
+use crate::shell::{assigned, basename, lex, unquote, unversioned, Command, Heredoc, Word};
 
 const PROGRAMS: &[&str] = &[
     "ssh",
@@ -71,9 +71,40 @@ const DEVICES: &[&str] = &["/dev/tcp/", "/dev/udp/"];
 /// Commands that run the word after them as a program or script. A version
 /// suffix is ignored, so `python3` and `php8.3` count.
 const LAUNCHERS: &[&str] = &[
-    "sudo", "doas", "env", "nohup", "time", "nice", "ionice", "exec", "command", "builtin",
-    "timeout", "xargs", "stdbuf", "watch", "setsid", "source", ".", "sh", "bash", "zsh", "dash",
-    "ksh", "fish", "nu", "python", "php", "perl", "ruby", "node", "deno", "bun", "npx", "tsx",
+    "sudo",
+    "systemd-run",
+    "doas",
+    "env",
+    "nohup",
+    "time",
+    "nice",
+    "ionice",
+    "exec",
+    "command",
+    "builtin",
+    "timeout",
+    "xargs",
+    "stdbuf",
+    "watch",
+    "setsid",
+    "source",
+    ".",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "nu",
+    "python",
+    "php",
+    "perl",
+    "ruby",
+    "node",
+    "deno",
+    "bun",
+    "npx",
+    "tsx",
     "ts-node",
 ];
 /// Shell keywords that can stand before a segment's program.
@@ -351,9 +382,7 @@ impl<'a> Flow<'a> {
     /// Whether command `i` only writes a heredoc out, and bash runs nothing
     /// in it.
     fn written_out(&self, i: usize, heredoc: &Heredoc) -> bool {
-        let body = &heredoc.body;
-        let literal = !heredoc.expands || !(body.contains("$(") || body.contains('`'));
-        literal
+        heredoc.is_literal()
             && matches!(program(&self.commands[i].words), Some("cat" | "tee"))
             && self.output_is_data(i)
     }
@@ -463,17 +492,28 @@ pub(crate) fn data_starts(commands: &[Command]) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// The text on a line that is only data: heredocs `cat` or `tee` writes out,
-/// and a reader's arguments. For a guard that reads the raw line.
+/// The text on a line that is only data, as written: heredocs `cat` or `tee`
+/// writes out, a reader's arguments, and whatever is given to a program that
+/// takes text without running it, such as a commit message. For a guard that
+/// reads the raw line.
 pub(crate) fn data_texts(commands: &[Command]) -> Vec<&str> {
     let flow = Flow::new(commands);
     let mut texts = Vec::new();
     for (i, command) in commands.iter().enumerate() {
-        let written = command.heredocs.iter().filter(|h| flow.written_out(i, h));
-        texts.extend(written.map(|h| h.body.as_str()));
-        if let Some(start) = flow.data_from(i) {
-            let args = command.words[start..].iter().filter(|w| !w.redirect);
-            texts.extend(args.map(|w| w.text.as_str()));
+        let passive = flow.passive(i) && flow.output_is_data(i);
+        let data = |h: &&Heredoc| flow.written_out(i, h) || (passive && h.is_literal());
+        texts.extend(
+            command
+                .heredocs
+                .iter()
+                .filter(data)
+                .map(|h| h.body.as_str()),
+        );
+        if let Some(start) = flow.data_from(i).or(passive.then_some(0)) {
+            // A substitution in a word still runs.
+            let args = command.words[start..].iter();
+            let args = args.filter(|w| !w.redirect && !w.partial);
+            texts.extend(args.map(|w| w.raw.as_str()));
         }
     }
     texts
@@ -652,13 +692,18 @@ fn add_script(found: &mut Vec<PathBuf>, words: &[&str], dirs: &[PathBuf]) {
 
 /// The word a simple command runs as its program, past any assignments,
 /// keywords, launchers and their options, and whether a launcher ran it.
-/// `php -l` only checks syntax, so its file is not run.
+/// `php -l` and `bash -n` only check syntax, so their file is not run.
 fn program_of<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
     let mut launcher = None;
     let mut values: &[&str] = &[];
     let mut words = words.iter().copied();
     while let Some(word) = words.next() {
-        if launcher == Some("php") && matches!(word, "-l" | "--syntax-check") {
+        let checks = match launcher {
+            Some("php") => matches!(word, "-l" | "--syntax-check"),
+            Some(name) => SHELLS.contains(&name) && word == "-n",
+            None => false,
+        };
+        if checks {
             return None;
         }
         // A number is a count or duration, such as `timeout 5s` takes.
@@ -691,12 +736,6 @@ fn launcher_values(name: &str) -> &'static [&'static str] {
 
 fn is_launcher(word: &str) -> bool {
     LAUNCHERS.contains(&basename(word)) || LAUNCHERS.contains(&unversioned(word))
-}
-
-/// A program's name without its directory or version, so `/usr/bin/php8.3`
-/// reads as `php`.
-fn unversioned(word: &str) -> &str {
-    basename(word).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
 }
 
 #[cfg(test)]
