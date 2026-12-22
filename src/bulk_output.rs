@@ -49,7 +49,7 @@ pub fn check(payload: &Payload) -> Option<String> {
 
 /// Reads the line through the lexer the other guards share, which compiles no
 /// regex for an ordinary one. Compiling some here would add 600 us to every
-/// command that mentions cargo, against a budget of well under 1 ms.
+/// command that mentions cargo.
 fn check_with(payload: &Payload, env_target: Option<&str>) -> Option<String> {
     let command = &payload.command;
     if !command.contains("cargo") && !command.contains("CARGO_TARGET_DIR") {
@@ -83,10 +83,12 @@ fn check_with(payload: &Payload, env_target: Option<&str>) -> Option<String> {
                 Some(args) if launch.name == "cargo" => args,
                 _ => &[],
             };
-            let builds = args
-                .iter()
-                .find(|arg| !arg.starts_with(['-', '+']))
-                .is_some_and(|verb| BUILDS.contains(verb));
+            let verb = args.iter().find(|arg| !arg.starts_with(['-', '+']));
+            // Cleaning one of these locations is what frees it.
+            if verb == Some(&"clean") {
+                continue;
+            }
+            let builds = verb.is_some_and(|verb| BUILDS.contains(verb));
 
             let target = option(args, "--target-dir")
                 .or(assigned)
