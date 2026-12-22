@@ -700,7 +700,8 @@ fn program_of<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
     while let Some(word) = words.next() {
         let checks = match launcher {
             Some("php") => matches!(word, "-l" | "--syntax-check"),
-            Some(name) => SHELLS.contains(&name) && word == "-n",
+            // To `nu`, `-n` means to read no config.
+            Some(name) => SHELLS.contains(&name) && name != "nu" && word == "-n",
             None => false,
         };
         if checks {
