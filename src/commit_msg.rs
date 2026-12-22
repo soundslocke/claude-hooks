@@ -8,6 +8,7 @@
 use std::fs::read_to_string;
 use std::iter::once;
 use std::mem::take;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -108,7 +109,7 @@ fn message(script: &Script, i: usize) -> Option<String> {
         match option {
             'm' => parts.push(value.to_string()),
             'F' if value == "-" => parts.push(stdin_heredoc(commands, i)),
-            'F' => parts.push(read_to_string(locate(value, &git.dir)).unwrap_or_default()),
+            'F' => parts.push(message_file(script, i, &locate(value, &git.dir))),
             _ => {}
         }
     }
@@ -154,6 +155,21 @@ fn value_option(arg: &str) -> Option<(char, Option<&str>)> {
     }
     let value = &cluster[at + 1..];
     Some((option, (!value.is_empty()).then_some(value)))
+}
+
+/// What `file` holds when command `i` reads it: the heredoc `cat` last writes
+/// there earlier on the line, or else what is on disk. Empty when another
+/// program writes it, since that text is not known.
+fn message_file(script: &Script, i: usize, file: &Path) -> String {
+    let writer = (0..i).rev().find(|&j| {
+        let mut words = script.commands[j].words.iter();
+        words.any(|w| w.redirect && !w.input && locate(&w.text, &script.dirs[j]) == file)
+    });
+    let Some(writer) = writer.map(|j| &script.commands[j]) else {
+        return read_to_string(file).unwrap_or_default();
+    };
+    let written = writer.heredocs.first().filter(|_| is_cat(writer));
+    written.map(body).unwrap_or_default()
 }
 
 /// The heredoc command `i` reads, its own or one `cat` pipes into it.
