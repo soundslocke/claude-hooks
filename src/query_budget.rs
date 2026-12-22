@@ -28,7 +28,7 @@ use regex::Regex;
 
 use crate::payload::Payload;
 use crate::script::{launch, plain, scripts, skip_options, tighter, Launch};
-use crate::shell::{basename, is_assignment};
+use crate::shell::basename;
 
 pub const MAX_SECONDS: f64 = 120.0;
 
@@ -108,26 +108,17 @@ pub fn check(payload: &Payload) -> Option<String> {
     for script in scripts(command, &payload.cwd).ok()? {
         for command in &script.commands {
             let words = plain(command);
-            // A client kept in a variable, as in `M="mysql -u x"; $M -e ...`.
-            let held = words
-                .iter()
-                .filter(|w| is_assignment(w))
-                .filter_map(|w| w.split_once('='))
-                .map(|(_, value)| value.split_whitespace().collect::<Vec<_>>())
-                .filter(|value| value.len() > 1);
-            for words in held.chain([words.clone()]) {
-                let Some(run) = launch(&words).and_then(in_container) else {
-                    continue;
-                };
-                match client(&run) {
-                    Some(Client::Repl) => return Some(format!("{REPL}\n\n{APPROVAL}")),
-                    Some(Client::Query) => {
-                        queries = true;
-                        client_bounded &= tighter(script.timeout, run.timeout)
-                            .is_some_and(|s| s > 0.0 && s <= MAX_SECONDS);
-                    }
-                    None => {}
+            let Some(run) = launch(&words).and_then(in_container) else {
+                continue;
+            };
+            match client(&run) {
+                Some(Client::Repl) => return Some(format!("{REPL}\n\n{APPROVAL}")),
+                Some(Client::Query) => {
+                    queries = true;
+                    client_bounded &= tighter(script.timeout, run.timeout)
+                        .is_some_and(|s| s > 0.0 && s <= MAX_SECONDS);
                 }
+                None => {}
             }
         }
     }
