@@ -21,6 +21,7 @@ mod search_budget;
 mod shell;
 mod stale_shells;
 mod stale_vendor;
+mod trusted_hosts;
 mod waiter_loop;
 
 use std::env::args;

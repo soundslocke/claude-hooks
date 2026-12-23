@@ -1,8 +1,8 @@
-//! Compiles the command rules in the settings file into the binary, so the
-//! hook reads no file at runtime. The file is `settings.toml` at the repo
-//! root, ignored by git because this repo is public, or the path
-//! `CLAUDE_HOOKS_SETTINGS` names. A missing file means no rules; one that is
-//! malformed or cannot be read fails the build.
+//! Compiles the command rules and trusted hosts in the settings file into the
+//! binary, so the hook reads no file at runtime. The file is `settings.toml`
+//! at the repo root, ignored by git because this repo is public, or the path
+//! `CLAUDE_HOOKS_SETTINGS` names. A missing file means no rules and no
+//! trusted hosts; one that is malformed or cannot be read fails the build.
 
 use std::env::var;
 use std::fmt::Write as _;
@@ -25,14 +25,14 @@ fn main() {
     // cheap and picks the file up as soon as it is created.
     println!("cargo:rerun-if-changed={}", path.display());
 
-    let rules = match read_to_string(&path) {
+    let settings = match read_to_string(&path) {
         Ok(text) => parse(&text, &home).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
         Err(e) => panic!("{}: {e}", path.display()),
     };
 
     let mut out = String::from("pub(crate) const RULES: &[Rule] = &[\n");
-    for rule in &rules {
+    for rule in &settings.rules {
         writeln!(
             out,
             "    Rule {{ not: &[{}], instead: {:?}, within: &[{}] }},",
@@ -52,8 +52,23 @@ fn main() {
     }
     out.push_str("];\n");
 
-    let dest = Path::new(&var("OUT_DIR").unwrap()).join("command_rules.rs");
-    write(dest, out).unwrap();
+    let dir = var("OUT_DIR").unwrap();
+    write(Path::new(&dir).join("command_rules.rs"), out).unwrap();
+    write(
+        Path::new(&dir).join("trusted_hosts.rs"),
+        format!(
+            "pub(crate) const TRUSTED_HOSTS: &[&str] = &{:?};\n",
+            settings.trusted_hosts
+        ),
+    )
+    .unwrap();
+}
+
+#[derive(Default)]
+struct Settings {
+    rules: Vec<Rule>,
+    /// Host names the remote-access guard does not ask about, `*` allowed.
+    trusted_hosts: Vec<String>,
 }
 
 struct Rule {
@@ -63,13 +78,52 @@ struct Rule {
     within: Vec<String>,
 }
 
-fn parse(text: &str, home: &str) -> Result<Vec<Rule>, String> {
+fn parse(text: &str, home: &str) -> Result<Settings, String> {
     let table: Table = text.parse().map_err(|e| format!("{e}"))?;
     for key in table.keys() {
-        if key != "rule" {
-            return Err(format!("unknown key `{key}`; rules go in [[rule]] tables"));
+        if !["rule", "remote-access"].contains(&key.as_str()) {
+            return Err(format!(
+                "unknown key `{key}`; use [[rule]] or [remote-access] tables"
+            ));
         }
     }
+    Ok(Settings {
+        rules: parse_rules(&table, home)?,
+        trusted_hosts: match table.get("remote-access") {
+            Some(value) => parse_hosts(value).map_err(|e| format!("remote-access: {e}"))?,
+            None => Vec::new(),
+        },
+    })
+}
+
+fn parse_hosts(value: &Value) -> Result<Vec<String>, String> {
+    let table = value.as_table().ok_or("must be a table")?;
+    for key in table.keys() {
+        if key != "trusted-hosts" {
+            return Err(format!("unknown key `{key}`"));
+        }
+    }
+    let hosts = strings(
+        table
+            .get("trusted-hosts")
+            .ok_or("missing `trusted-hosts`")?,
+        "trusted-hosts",
+    )?;
+    let named = |host: &str| {
+        host.chars().any(|c| c.is_ascii_alphanumeric())
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-*".contains(c))
+    };
+    match hosts.iter().find(|host| !named(host)) {
+        Some(host) => Err(format!(
+            "`{host}` must be a host name, with no user, port or path"
+        )),
+        None => Ok(hosts),
+    }
+}
+
+fn parse_rules(table: &Table, home: &str) -> Result<Vec<Rule>, String> {
     let Some(rules) = table.get("rule") else {
         return Ok(Vec::new());
     };

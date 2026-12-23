@@ -22,6 +22,9 @@
 //! runs `scp`. A file the command only reads, as `grep` or `wc` would, is data
 //! and is not checked. A false positive costs one prompt; a miss costs a
 //! connection nobody approved.
+//!
+//! A connection only to hosts the settings file trusts does not ask, when it
+//! is on the command line itself and not in a script (see `trusted_hosts`).
 
 use std::cell::RefCell;
 use std::fs::{metadata, read};
@@ -37,6 +40,7 @@ use crate::script::{
     launch, locate, plain, plain_text, scripts, seconds, takes_next, value_options, SHELLS,
 };
 use crate::shell::{assigned, basename, lex, unquote, unversioned, Command, Heredoc, Word};
+use crate::trusted_hosts::{trusted_program, TRUSTED_HOSTS};
 
 const PROGRAMS: &[&str] = &[
     "ssh",
@@ -196,7 +200,11 @@ enum Live<'a> {
 }
 
 pub fn check(payload: &Payload) -> Option<String> {
-    let mut hits = command_hits(&payload.command);
+    check_hosts(payload, TRUSTED_HOSTS)
+}
+
+fn check_hosts(payload: &Payload, trusted: &[&str]) -> Option<String> {
+    let mut hits = command_hits(&payload.command, trusted);
     for script in script_files(&payload.command, &payload.cwd) {
         let Ok(bytes) = read(&script) else {
             continue;
@@ -214,8 +222,9 @@ pub fn check(payload: &Payload) -> Option<String> {
 }
 
 /// Each remote program or socket device the command could run, skipping
-/// text that is only data. A command the lexer cannot follow is read whole.
-fn command_hits(command: &str) -> Vec<Hit> {
+/// text that is only data and connections only to `trusted` hosts. A command
+/// the lexer cannot follow is read whole.
+fn command_hits(command: &str, trusted: &[&str]) -> Vec<Hit> {
     let source = |n: usize| command.lines().nth(n);
     let mut hits = Vec::new();
     let Ok(commands) = lex(command) else {
@@ -224,7 +233,7 @@ fn command_hits(command: &str) -> Vec<Hit> {
         }
         return hits;
     };
-    for live in Flow::new(&commands).live() {
+    for live in Flow::new(&commands).live(trusted) {
         match live {
             Live::Word(word) => {
                 for (name, n) in matches(&word.text) {
@@ -360,11 +369,16 @@ impl<'a> Flow<'a> {
     /// The words and heredoc bodies that could run as code: all of them,
     /// less a reader's arguments, a `for` loop's list, and a heredoc that
     /// `cat` or `tee` writes out, when nothing on the line could run those.
-    fn live(&self) -> Vec<Live<'a>> {
+    /// A program that connects only to `trusted` hosts is left out too.
+    fn live(&self, trusted: &[&str]) -> Vec<Live<'a>> {
         let mut live = Vec::new();
         for (i, command) in self.commands.iter().enumerate() {
             let data = self.data_from(i);
+            let approved = trusted_program(self.commands, i, trusted);
             for (j, word) in command.words.iter().enumerate() {
+                if approved == Some(j) {
+                    continue;
+                }
                 if data.is_none_or(|start| j < start || word.redirect) {
                     live.push(Live::Word(word));
                 }
@@ -747,13 +761,21 @@ mod tests {
 
     use super::*;
 
+    const TRUSTED: &[&str] = &["dev", "*.staging.example.com"];
+
     fn bash_in(cwd: &str, command: &str) -> Option<String> {
-        check(&Payload {
+        trusting(&[], cwd, command)
+    }
+
+    /// Checks with these hosts trusted, whatever the settings file says.
+    fn trusting(hosts: &[&str], cwd: &str, command: &str) -> Option<String> {
+        let payload = Payload {
             tool_name: "Bash".to_string(),
             command: command.to_string(),
             cwd: cwd.to_string(),
             ..Payload::default()
-        })
+        };
+        check_hosts(&payload, hosts)
     }
 
     fn bash(command: &str) -> Option<String> {
@@ -1049,6 +1071,83 @@ mod tests {
         assert!(bash_in(dir, "php -l ftp.php").is_none());
         assert!(bash_in(dir, "php8.3 --syntax-check ftp.php").is_none());
         assert!(bash_in(dir, "php ftp.php").is_some());
+    }
+
+    #[test]
+    fn allows_connections_only_to_trusted_hosts() {
+        for command in [
+            "ssh dev",
+            "ssh -p 2222 deploy@DEV 'ls /srv/app'",
+            "ssh -o BatchMode=yes -oConnectTimeout=5 -tt dev -v -- uptime",
+            "ssh a.staging.example.com uptime | head -5",
+            "if ssh dev true; then echo up; fi",
+            "scp -rP 2222 ./a:b.txt deploy@dev:/srv/",
+            "scp dev:/a a.staging.example.com:/b",
+            "rsync -avz --delete --exclude=.git dist/ dev:/srv/app/",
+            "sftp deploy@dev:/srv",
+        ] {
+            assert!(trusting(TRUSTED, "", command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn asks_when_any_destination_is_not_trusted() {
+        for command in [
+            "ssh prod 'ping dev'",
+            "ssh dev@prod",
+            "ssh dev.evil.com",
+            "ssh staging.example.com.evil.com",
+            "ssh dev uptime; ssh prod uptime",
+            "ssh dev 'ssh prod uptime'",
+            "ssh dev <<'EOF'\nssh prod\nEOF",
+            "scp dev:/a prod:/b",
+            "scp - prod:/b",
+            "rsync -a prod:/a dev:/b",
+            "rsync -a a/ b/",
+            "sftp prod:dev",
+            "nc dev 22",
+        ] {
+            assert!(trusting(TRUSTED, "", command).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn asks_when_a_trusted_destination_could_be_another() {
+        for command in [
+            "ssh $HOST",
+            "ssh dev$(cat suffix)",
+            "ssh dev$SUFFIX",
+            "ssh -p {22,prod} dev",
+            "ssh dev $OPTIONS uptime",
+            "ssh -J prod dev",
+            "ssh dev -J prod",
+            "ssh -vJprod dev",
+            "ssh -W prod:22 dev",
+            "ssh -L 8080:prod:80 dev",
+            "ssh -S /tmp/prod.sock dev",
+            "ssh -F other.conf dev",
+            "ssh -o ProxyCommand=./hop dev",
+            "ssh -o HostName=prod dev",
+            "ssh -o 'User=a\nProxyJump=prod' dev",
+            "scp $SRC dev:/a",
+            "scp x{/a,prod:/b} dev:/c",
+            "rsync -e ./hop a/ dev:/b",
+            "rsync -ave ./hop a/ dev:/b",
+            "rsync --rsh=./hop a/ dev:/b",
+            "RSYNC_RSH=./hop rsync a/ dev:/b",
+            "export RSYNC_RSH=./hop; rsync a/ dev:/b",
+            "sftp -b batch dev",
+        ] {
+            assert!(trusting(TRUSTED, "", command).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn asks_for_a_trusted_host_inside_a_script() {
+        let scratch = Scratch::new("trusted");
+        let dir = scratch.0.to_str().unwrap();
+        scratch.write("deploy.sh", "ssh dev uptime\n", 0o755);
+        assert!(trusting(TRUSTED, dir, "./deploy.sh").is_some());
     }
 
     #[test]

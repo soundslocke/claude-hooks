@@ -31,7 +31,7 @@ scratchpad holding over 2 GiB of RAM-backed `/tmp`. That walk runs only when
 
 | Confirm guard | Tools | Asks before |
 |---|---|---|
-| `remote-access` | Bash, Monitor | any command, or script it runs, that mentions `ssh`, `scp`, `sftp`, `rsync`, `nc`, `socat`, `/dev/tcp/` or another remote shell, tunnel or file transfer, even read-only |
+| `remote-access` | Bash, Monitor | any command, or script it runs, that mentions `ssh`, `scp`, `sftp`, `rsync`, `nc`, `socat`, `/dev/tcp/` or another remote shell, tunnel or file transfer, even read-only, unless it connects only to trusted hosts (see Trusted hosts) |
 
 ## Install
 
@@ -69,6 +69,24 @@ costs a wrong denial, never a miss.
 Run `just install` after editing the file. A malformed file fails the build, and
 a missing one builds with no rules. Git ignores `settings.toml`, since this repo
 is public.
+
+## Trusted hosts
+
+`remote-access` does not ask about hosts listed in `settings.toml`:
+
+```toml
+[remote-access]
+trusted-hosts = ["dev.example.com", "*.staging.example.com"]
+```
+
+This covers `ssh`, `scp`, `sftp` and `rsync` run directly, when every
+destination on the command line is trusted. It still asks when it cannot be
+sure: a host in a variable, an option it does not know to be harmless (`-J`,
+`-L`, `-F`, `-o ProxyCommand=...`, `rsync -e`), a wrapper such as `timeout` or
+`sudo`, a second hop as in `ssh dev 'ssh prod'`, or a connection inside a script.
+
+Names match as typed, so list an `~/.ssh/config` alias by its own name. A
+trusted host is trusted for everything, deletes included.
 
 ## Public repo guard
 

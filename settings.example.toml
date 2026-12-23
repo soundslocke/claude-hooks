@@ -1,6 +1,18 @@
 # Copy to settings.toml in this directory (git ignores it, since this repo is
-# public), or point CLAUDE_HOOKS_SETTINGS at a file, and run `just install`. The rules are compiled into the binary, so
-# nothing is read at runtime, and a malformed file fails the build.
+# public), or point CLAUDE_HOOKS_SETTINGS at a file, and run
+# `just install`. The settings are compiled into the binary, so nothing is
+# read at runtime, and a malformed file fails the build.
+
+# trusted-hosts: hosts the remote-access guard does not ask about when ssh,
+#                scp, sftp or rsync connects only to them. `*` matches any
+#                characters. Names match as typed, so list an ~/.ssh/config
+#                alias by its own name. Everything done on a trusted host goes
+#                through, deletes included, so leave production out.
+
+[remote-access]
+trusted-hosts = ["dev.example.com", "*.staging.example.com"]
+
+# Command rules:
 #
 # not:     commands to deny, each as words that must stand in a row among
 #          the words a command could run, past any wrapper such as `timeout`
