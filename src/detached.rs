@@ -41,9 +41,6 @@ pub fn report(payload: &Payload) -> Option<String> {
         // The first Stop of a turn.
         let _ = turn_path.as_ref().map(remove_file);
     }
-    if payload.agents_running {
-        return None;
-    }
     let uptime = read_uptime()?;
     let processes = read_processes()?;
 
@@ -56,12 +53,14 @@ pub fn report(payload: &Payload) -> Option<String> {
     strays.retain(|&pid| !settled.contains(&key(pid)));
     // Claude has now had its chance at what this turn raised. Settled any
     // sooner, one would be forgotten when the user interrupts the turn.
-    let left = strays.iter().map(|&pid| key(pid));
-    append(settled_path, left.filter(|key| raised.contains(key)));
+    let (left, mut strays): (Vec<u32>, Vec<u32>) = strays
+        .into_iter()
+        .partition(|&pid| raised.contains(&key(pid)));
+    append(settled_path, left.iter().map(|&pid| key(pid)));
     // One that is started again each time it is stopped has a new pid, and
     // would hold the turn open forever.
     strays.retain(|&pid| !raised.contains(&command(pid)));
-    if strays.is_empty() {
+    if strays.is_empty() || payload.agents_running {
         return None;
     }
 

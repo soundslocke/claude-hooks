@@ -9,17 +9,25 @@ use std::process::Command;
 /// subshell, which would be named `claude` too.
 const SESSION: &str = r#"
 export CLAUDE_PID=$$
-bash -c 'sleep 60 > /dev/null 2>&1 & echo $! > pid'
+# The marker makes this pass for the harness's wrapper, so the loop goes by the
+# command it is running.
+bash -c 'bash -c ": /shell-snapshots/; for i in 60 61; do sleep \$i; done; :" > /dev/null 2>&1 &
+    echo $! > loop'
 stop() {
-    echo "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":$1}" > in
+    echo "{\"hook_event_name\":\"Stop\",\"stop_hook_active\":$1,\"background_tasks\":[$2]}" > in
     "$HOOK" < in > out
     if [[ $(< out) == *'"decision":"block"'* ]]; then echo raised; else echo silent; fi
 }
 stop false # the user interrupts the turn this holds open
 stop false
-stop true # Claude leaves the process running
+pkill -P "$(< loop)" # the loop moves on to its next command
+stop true # Claude leaves the loop running
+bash -c 'sleep 62 > /dev/null 2>&1 & echo $! > sleep'
 stop false
-kill "$(< pid)"
+stop true '{"type":"subagent"}' # Claude leaves that one for a subagent
+stop false
+pkill -P "$(< loop)"
+kill "$(< loop)" "$(< sleep)"
 "#;
 
 #[test]
@@ -41,6 +49,6 @@ fn raises_a_process_until_a_turn_has_dealt_with_it() {
     let stops = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
         stops.split_whitespace().collect::<Vec<_>>(),
-        ["raised", "raised", "silent", "silent"]
+        ["raised", "raised", "silent", "raised", "silent", "silent"]
     );
 }
