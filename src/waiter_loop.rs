@@ -10,10 +10,10 @@
 //! ends it, so a bound does not make a sleeping `while` loop acceptable.
 //!
 //! Denied shapes:
-//!   - A `while`, `until` or `for ((;;))` loop that sleeps, spins on an empty
-//!     body, or asks whether a process exists (`pgrep`, `pidof`, `kill -0`,
-//!     `ps | grep`). `pgrep -f` also matches the polling shell's own command
-//!     line, so such a loop can never end on its own.
+//!   - A `while`, `until` or `for ((;;))` loop that sleeps, spins on a body
+//!     that does no work, or asks whether a process exists (`pgrep`, `pidof`,
+//!     `kill -0`, `ps | grep`). `pgrep -f` also matches the polling shell's own
+//!     command line, so such a loop can never end on its own.
 //!   - A counted `for` loop that probes a process between sleeps, or whose
 //!     sleeps add up past `MAX_POLL_SECONDS`.
 //!   - Following a file under /tmp, where detached jobs and the harness's own
@@ -108,7 +108,9 @@ wrong guess burns the whole bound.";
 
 const BUSY_LOOP: &str = "DENIED: busy-wait loop.
 
-This loop has an empty body, so it spins a CPU until its condition changes.";
+This loop's body does no work, so it spins a CPU until its condition changes.
+A bare `wait` is no better: it returns at once when no child is left. A stand-in
+for a daemon needs no loop, only `exec sleep 300`.";
 
 const FOLLOWS_TMP: &str = "DENIED: following a file under /tmp.
 
@@ -404,10 +406,11 @@ fn probe_reason(probe: &str) -> String {
     )
 }
 
-/// A body of nothing but `:` and `true`.
+/// A body of nothing but `:`, `true` and a bare `wait`, which returns at once
+/// when the shell has no child left.
 fn is_empty_body(body: &str) -> bool {
     body.split(|c: char| c == ';' || c.is_whitespace())
-        .all(|word| word.is_empty() || word == ":" || word == "true")
+        .all(|word| matches!(word, "" | ":" | "true" | "wait"))
 }
 
 /// How many times a counted loop runs, when its header spells that out.
@@ -540,6 +543,7 @@ mod tests {
     fn denies_busy_waits() {
         assert!(denied("while ! test -f x; do :; done"));
         assert!(denied("until [ -s out ]; do true; done"));
+        assert!(denied("sleep 1000 & while :; do wait; done"));
     }
 
     #[test]
