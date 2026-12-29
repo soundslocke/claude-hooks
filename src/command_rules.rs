@@ -12,8 +12,8 @@
 //! `rg gulp` or `echo gulp` are data. The text a shell runs is checked the
 //! same way: a `-c` string, `eval` and `watch` arguments, a heredoc or
 //! here-string a shell reads, and text piped into a shell. A line the parser
-//! cannot follow is matched as plain text, so a miss there costs a wrong
-//! denial, never a command that should have been stopped.
+//! cannot follow is matched as plain text and gets no exception, so a miss
+//! there costs a wrong denial, never a command that should have been stopped.
 //!
 //! A rule's `within` is checked against the directory each command runs in,
 //! after any `cd` before it, or the working directory when a `cd` goes
@@ -45,6 +45,9 @@ include!(concat!(env!("OUT_DIR"), "/command_rules.rs"));
 /// The words of one command that could run, and where it could run.
 struct Run {
     words: Vec<String>,
+    /// Whether the parser could follow it. Otherwise its words may come from a
+    /// comment or a quoted mention.
+    parsed: bool,
     dirs: Vec<PathBuf>,
 }
 
@@ -69,7 +72,7 @@ fn check_rules(payload: &Payload, rules: &[Rule]) -> Option<String> {
     rules.iter().find_map(|rule| {
         let denied = rule.not.iter().find(|not| {
             runs.iter().any(|run| {
-                holds(&run.words, not) && !excepted(rule, &run.words) && in_scope(rule, &run.dirs)
+                holds(&run.words, not) && !excepted(rule, run) && in_scope(rule, &run.dirs)
             })
         })?;
         Some(format!(
@@ -95,6 +98,7 @@ fn runs(text: &str, cwd: &str) -> Vec<Run> {
             let known = dir.is_absolute();
             found.push(Run {
                 words: live_words(command, data[i]),
+                parsed: true,
                 dirs: vec![if known { dir.clone() } else { cwd.into() }],
             });
         }
@@ -111,6 +115,7 @@ fn unread_runs(text: PlainText) -> Vec<Run> {
         .into_iter()
         .map(|words| Run {
             words,
+            parsed: false,
             dirs: dirs.clone(),
         })
         .collect()
@@ -155,8 +160,9 @@ fn holds(run: &[String], not: &[&str]) -> bool {
 
 /// Whether `run` holds what a rule's `unless` names. A flag is also found with
 /// a value attached, as `--headless` is in `--headless=new`.
-fn excepted(rule: &Rule, run: &[String]) -> bool {
+fn excepted(rule: &Rule, run: &Run) -> bool {
     let bare: Vec<String> = run
+        .words
         .iter()
         .map(|word| match word.split_once('=') {
             Some((flag, _)) if flag.starts_with('-') => flag.to_string(),
@@ -164,7 +170,7 @@ fn excepted(rule: &Rule, run: &[String]) -> bool {
         })
         .collect();
     let mut exceptions = rule.unless.iter();
-    exceptions.any(|unless| holds(run, unless) || holds(&bare, unless))
+    run.parsed && exceptions.any(|unless| holds(&run.words, unless) || holds(&bare, unless))
 }
 
 /// Whether `word` names `program`.
@@ -381,6 +387,8 @@ mod tests {
         assert!(denied("chrome --mode=edit x.html"));
         assert!(denied("chrome x.html"));
         assert!(denied("chrome --headless=new a.html; chrome b.html"));
+        // Matched as text, where a comment is no different from an argument.
+        assert!(denied("chrome x.html 3<>f # not --headless"));
     }
 
     #[test]
