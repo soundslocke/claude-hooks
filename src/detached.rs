@@ -12,9 +12,10 @@
 //! they get `CLAUDE_PROJECT_DIR`, so what a plugin's hook started is left out.
 //!
 //! This holds the turn open so Claude deals with each stray, once: a process
-//! left running on purpose is not raised again. It waits while a subagent or
-//! teammate is still working, since the stray may be a server that one is using.
-//! The session takes another turn when it is done.
+//! still there when that turn ends was left running on purpose, and is not
+//! raised again. It waits while a subagent or teammate is still working, since
+//! the stray may be a server that one is using. The session takes another turn
+//! when it is done.
 
 use std::collections::{HashMap, HashSet};
 use std::env::{var, var_os};
@@ -34,7 +35,7 @@ const WRAPPERS: &[&str] = &["/shell-snapshots/", "__CLAUDE_CC_COMMAND_TEXT"];
 
 pub fn report(payload: &Payload) -> Option<String> {
     let session = find_session(parent_id())?;
-    let raised_path = runtime_file("detached");
+    let settled_path = runtime_file("detached");
     let turn_path = runtime_file(&format!("turn-{session}"));
     if !payload.stop_hook_active {
         // The first Stop of a turn.
@@ -49,18 +50,23 @@ pub fn report(payload: &Payload) -> Option<String> {
     // A pid may be reused, but not with the same start time.
     let key = |pid: u32| format!("{pid} {}", processes[&pid].start_ticks);
     let command = |pid: u32| format!("{:?}", name(pid, &processes));
-    let raised = read_lines(raised_path.as_ref());
+    let settled = read_lines(settled_path.as_ref());
+    let raised = read_lines(turn_path.as_ref());
+    let mut strays = strays(&processes, session, |pid| started_by(pid, session));
+    strays.retain(|&pid| !settled.contains(&key(pid)));
+    // Claude has now had its chance at what this turn raised. Settled any
+    // sooner, one would be forgotten when the user interrupts the turn.
+    let left = strays.iter().map(|&pid| key(pid));
+    append(settled_path, left.filter(|key| raised.contains(key)));
     // One that is started again each time it is stopped has a new pid, and
     // would hold the turn open forever.
-    let raised_this_turn = read_lines(turn_path.as_ref());
-    let mut strays = strays(&processes, session, |pid| started_by(pid, session));
-    strays.retain(|&pid| !raised.contains(&key(pid)) && !raised_this_turn.contains(&command(pid)));
+    strays.retain(|&pid| !raised.contains(&command(pid)));
     if strays.is_empty() {
         return None;
     }
 
-    let recorded = append(raised_path, strays.iter().map(|&pid| key(pid)))
-        && append(turn_path, strays.iter().map(|&pid| command(pid)));
+    let lines = strays.iter().flat_map(|&pid| [key(pid), command(pid)]);
+    let recorded = append(turn_path, lines);
     // Unrecorded, they are raised again next turn, but not in one already held
     // open, which would never end.
     if payload.stop_hook_active && !recorded {
@@ -132,10 +138,11 @@ fn started_by(pid: u32, session: u32) -> bool {
     })
 }
 
-/// Where to keep what was already raised: `detached` lists processes by pid and
-/// start time, and `turn-<session>` the commands raised in the current turn.
-/// The runtime directory is private to the user, unlike /tmp, and is emptied at
-/// logout. None on a system without one.
+/// Where to keep what was already raised: `detached` lists the processes Claude
+/// chose to leave, by pid and start time, and `turn-<session>` those raised in
+/// the current turn, along with their commands. The runtime directory is private
+/// to the user, unlike /tmp, and is emptied at logout. None on a system without
+/// one.
 fn runtime_file(name: &str) -> Option<PathBuf> {
     var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join(format!("claude-hooks-{name}")))
 }
