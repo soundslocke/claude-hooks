@@ -42,28 +42,35 @@ pub fn report(payload: &Payload) -> Option<String> {
 
     // A pid may be reused, but not with the same start time.
     let key = |pid: u32| format!("{pid} {}", processes[&pid].start_ticks);
+    let command = |pid: u32| format!("{session} {:?}", name(pid, &processes));
     let raised_path = raised_path();
     let raised = raised_path
         .as_ref()
         .and_then(|path| read_to_string(path).ok())
         .unwrap_or_default();
     let mut strays = strays(&processes, session, |pid| started_by(pid, session));
-    strays.retain(|&pid| !raised.lines().any(|line| line == key(pid)));
+    // Within a turn that a Stop hook already holds open, one that is started
+    // again each time it is stopped would hold it forever.
+    strays.retain(|&pid| {
+        let raised = |entry: String| raised.lines().any(|line| line == entry);
+        !raised(key(pid)) && !(payload.stop_hook_active && raised(command(pid)))
+    });
     if strays.is_empty() {
         return None;
     }
 
     let recorded = raised_path.is_some_and(|path| {
-        let keys: String = strays.iter().map(|&pid| key(pid) + "\n").collect();
+        let entries = strays.iter().flat_map(|&pid| [key(pid), command(pid)]);
+        let lines: String = entries.map(|entry| entry + "\n").collect();
         OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .and_then(|mut file| file.write_all(keys.as_bytes()))
+            .and_then(|mut file| file.write_all(lines.as_bytes()))
             .is_ok()
     });
-    // Unrecorded, they are raised again next turn. Within a turn that a Stop
-    // hook already holds open, that would never end.
+    // Unrecorded, they are raised again next turn, but not in one already held
+    // open, which would never end.
     if payload.stop_hook_active && !recorded {
         return None;
     }
@@ -133,9 +140,9 @@ fn started_by(pid: u32, session: u32) -> bool {
     })
 }
 
-/// The processes already raised, by pid and start time. The runtime directory
-/// is private to the user, unlike /tmp, and is emptied at logout. None on a
-/// system without one.
+/// The processes already raised, by pid and start time, and the commands each
+/// session was told of. The runtime directory is private to the user, unlike
+/// /tmp, and is emptied at logout. None on a system without one.
 fn raised_path() -> Option<PathBuf> {
     var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("claude-hooks-detached"))
 }
