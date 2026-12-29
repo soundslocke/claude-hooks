@@ -1,5 +1,8 @@
 //! Runs the built hook through the Stops of several turns.
 
+// The check reads /proc.
+#![cfg(target_os = "linux")]
+
 use std::fs::{create_dir_all, remove_file};
 use std::path::Path;
 use std::process::Command;
