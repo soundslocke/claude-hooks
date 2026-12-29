@@ -12,9 +12,9 @@
 //! they get `CLAUDE_PROJECT_DIR`, so what a plugin's hook started is left out.
 //!
 //! This holds the turn open so Claude deals with each stray, once: a process
-//! left running on purpose is not raised again. It waits while a subagent is
-//! still working, since the stray may be a server that subagent is using. The
-//! session takes another turn when the subagent ends.
+//! left running on purpose is not raised again. It waits while a subagent or
+//! teammate is still working, since the stray may be a server that one is using.
+//! The session takes another turn when it is done.
 
 use std::collections::{HashMap, HashSet};
 use std::env::{var, var_os};

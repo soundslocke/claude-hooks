@@ -18,8 +18,8 @@ scratchpad holding over 2 GiB of RAM-backed `/tmp`. That walk runs only when
 Stop also holds the turn open, once per process, when a command left something
 running outside the session's process tree, as `setsid`, `nohup` or a bare `&`
 does. Claude is told to stop it, or to tell the user why it stays. These are
-found by the `CLAUDE_PID` they inherited. The check waits while a subagent is
-still working, since it may be using one of them.
+found by the `CLAUDE_PID` they inherited. The check waits while a subagent or
+teammate is still working, since it may be using one of them.
 
 On SessionStart it caps every process a Bash command starts at 2 minutes of CPU
 time, through `CLAUDE_ENV_FILE`. The kernel enforces it, so it also stops a

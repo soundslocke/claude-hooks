@@ -9,7 +9,8 @@ pub struct Payload {
     pub hook_event_name: String,
     /// On Stop, whether a Stop hook has already held this turn open.
     pub stop_hook_active: bool,
-    /// On Stop, whether subagents are still working in the background.
+    /// On Stop, whether subagents or teammates are still working in the
+    /// background.
     pub agents_running: bool,
     pub session_id: String,
     pub tool_name: String,
@@ -49,10 +50,12 @@ impl Payload {
 
         // Lists only what is still in flight.
         let background = value.get("background_tasks").and_then(Value::as_array);
-        let agents_running = background
-            .into_iter()
-            .flatten()
-            .any(|task| matches!(text(task, "type").as_str(), "subagent" | "workflow"));
+        let agents_running = background.into_iter().flatten().any(|task| {
+            matches!(
+                text(task, "type").as_str(),
+                "subagent" | "teammate" | "workflow"
+            )
+        });
 
         Some(Payload {
             hook_event_name: text(&value, "hook_event_name"),
