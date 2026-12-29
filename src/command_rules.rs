@@ -33,6 +33,8 @@ pub(crate) struct Rule {
     /// Commands to deny, each as words: the program, then the words its
     /// arguments must start with.
     pub not: &'static [&'static [&'static str]],
+    /// Words that let a command through when it also holds them.
+    pub unless: &'static [&'static [&'static str]],
     pub instead: &'static str,
     /// Regexes over directory paths; empty means everywhere.
     pub within: &'static [&'static str],
@@ -66,8 +68,9 @@ fn check_rules(payload: &Payload, rules: &[Rule]) -> Option<String> {
     let runs = runs(&payload.command, &payload.cwd);
     rules.iter().find_map(|rule| {
         let denied = rule.not.iter().find(|not| {
-            runs.iter()
-                .any(|run| holds(&run.words, not) && in_scope(rule, &run.dirs))
+            runs.iter().any(|run| {
+                holds(&run.words, not) && !excepted(rule, &run.words) && in_scope(rule, &run.dirs)
+            })
         })?;
         Some(format!(
             "DENIED: `{}` here.\n\n{}",
@@ -150,6 +153,19 @@ fn holds(run: &[String], not: &[&str]) -> bool {
     })
 }
 
+/// Whether `run` holds what a rule's `unless` names. A flag is also found with
+/// a value attached, as `--headless` is in `--headless=new`.
+fn excepted(rule: &Rule, run: &[String]) -> bool {
+    let bare: Vec<String> = run
+        .iter()
+        .map(|word| match word.split_once('=') {
+            Some((flag, _)) if flag.starts_with('-') => flag.to_string(),
+            _ => word.clone(),
+        })
+        .collect();
+    rule.unless.iter().any(|unless| holds(&bare, unless))
+}
+
 /// Whether `word` names `program`.
 fn names(word: &str, program: &str, at_program: bool) -> bool {
     if package(word) == program {
@@ -187,11 +203,13 @@ mod tests {
 
     const GULP: Rule = Rule {
         not: &[&["npx", "gulp"], &["gulp"], &["npm", "exec", "gulp"]],
+        unless: &[],
         instead: "Run `npm run build <task>` instead.",
         within: &["^/home/u/code/app[^/]*(?:/|$)"],
     };
     const BARE_GULP: Rule = Rule {
         not: &[&["gulp"]],
+        unless: &[],
         instead: "No.",
         within: &[],
     };
@@ -338,6 +356,28 @@ mod tests {
         ] {
             assert!(bash_in(APP, command).is_none(), "{command}");
         }
+    }
+
+    #[test]
+    fn an_exception_covers_only_the_command_that_holds_it() {
+        const BROWSER: Rule = Rule {
+            not: &[&["chrome"]],
+            unless: &[&["--headless"]],
+            instead: "No.",
+            within: &[],
+        };
+        let denied = |command: &str| {
+            let payload = Payload {
+                command: command.to_string(),
+                cwd: "/".to_string(),
+                ..Payload::default()
+            };
+            check_rules(&payload, &[BROWSER]).is_some()
+        };
+        assert!(!denied("timeout 40 chrome --headless --screenshot x.html"));
+        assert!(!denied("bash -c 'chrome --headless=new x.html'"));
+        assert!(denied("chrome x.html"));
+        assert!(denied("chrome --headless=new a.html; chrome b.html"));
     }
 
     #[test]

@@ -71,8 +71,9 @@ to try just that guard by hand.
 `command-rules` denies commands listed in `settings.toml` at the repo root (or
 the file `CLAUDE_HOOKS_SETTINGS` names) and gives each rule's `instead` text
 as the reason. Each rule names the commands it rules out, by program and leading
-arguments, and can be limited to the directories a command runs in.
-`settings.example.toml` documents the format.
+arguments. It can make exceptions, such as a browser run with `--headless`, and
+can be limited to the directories a command runs in. `settings.example.toml`
+documents the format.
 
 A rule's words match wherever they stand in a row among the words a command
 could run, so any wrapper is seen through without a list of them: `timeout 900

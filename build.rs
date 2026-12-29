@@ -35,12 +35,9 @@ fn main() {
     for rule in &settings.rules {
         writeln!(
             out,
-            "    Rule {{ not: &[{}], instead: {:?}, within: &[{}] }},",
-            rule.not
-                .iter()
-                .map(|words| format!("&{words:?}"))
-                .collect::<Vec<_>>()
-                .join(", "),
+            "    Rule {{ not: &[{}], unless: &[{}], instead: {:?}, within: &[{}] }},",
+            word_slices(&rule.not),
+            word_slices(&rule.unless),
             rule.instead,
             rule.within
                 .iter()
@@ -64,6 +61,15 @@ fn main() {
     .unwrap();
 }
 
+/// Word lists as the items of a slice of slices.
+fn word_slices(lists: &[Vec<String>]) -> String {
+    lists
+        .iter()
+        .map(|words| format!("&{words:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Default)]
 struct Settings {
     rules: Vec<Rule>,
@@ -73,6 +79,7 @@ struct Settings {
 
 struct Rule {
     not: Vec<Vec<String>>,
+    unless: Vec<Vec<String>>,
     instead: String,
     /// Each `within` glob as an anchored regex over a directory path.
     within: Vec<String>,
@@ -139,23 +146,16 @@ fn parse_rules(table: &Table, home: &str) -> Result<Vec<Rule>, String> {
 fn parse_rule(rule: &Value, home: &str) -> Result<Rule, String> {
     let rule = rule.as_table().ok_or("must be a table")?;
     for key in rule.keys() {
-        if !["not", "instead", "within"].contains(&key.as_str()) {
+        if !["not", "unless", "instead", "within"].contains(&key.as_str()) {
             return Err(format!("unknown key `{key}`"));
         }
     }
 
-    let not = strings(rule.get("not").ok_or("missing `not`")?, "not")?
-        .iter()
-        .map(|command| {
-            command
-                .split_whitespace()
-                .map(String::from)
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    if not.is_empty() || not.iter().any(Vec::is_empty) {
-        return Err("`not` needs at least one non-empty command".into());
-    }
+    let not = word_lists(rule.get("not").ok_or("missing `not`")?, "not")?;
+    let unless = match rule.get("unless") {
+        Some(value) => word_lists(value, "unless")?,
+        None => Vec::new(),
+    };
 
     let instead = rule
         .get("instead")
@@ -175,9 +175,22 @@ fn parse_rule(rule: &Value, home: &str) -> Result<Rule, String> {
 
     Ok(Rule {
         not,
+        unless,
         instead,
         within,
     })
+}
+
+/// An array of strings, each split into words.
+fn word_lists(value: &Value, key: &str) -> Result<Vec<Vec<String>>, String> {
+    let lists: Vec<Vec<String>> = strings(value, key)?
+        .iter()
+        .map(|text| text.split_whitespace().map(String::from).collect())
+        .collect();
+    if lists.is_empty() || lists.iter().any(Vec::is_empty) {
+        return Err(format!("`{key}` needs at least one entry, and none empty"));
+    }
+    Ok(lists)
 }
 
 fn strings(value: &Value, key: &str) -> Result<Vec<String>, String> {

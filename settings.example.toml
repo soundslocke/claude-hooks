@@ -19,6 +19,9 @@ trusted-hosts = ["dev.example.com", "*.staging.example.com"]
 #          or `sudo` and inside `bash -c` strings. The first word also matches
 #          a program path by basename, as `./node_modules/.bin/gulp` does. One
 #          word such as `gulp` covers `npx gulp`, `npm exec gulp` and the rest.
+# unless:  optional exceptions, each as words like those in `not`. A command
+#          that also holds one goes through. A flag matches with or without a
+#          value, so `--headless` covers `--headless=new`.
 # instead: the deny reason, saying what to run instead.
 # within:  optional directory globs (`~/`, `*`, `**`) checked against the
 #          directory each command runs in, after any `cd` before it. Without
@@ -32,3 +35,8 @@ within = ["~/code/my-project*"]
 [[rule]]
 not = ["grep"]
 instead = "Use `rg`."
+
+[[rule]]
+not = ["google-chrome", "firefox"]
+unless = ["--headless"]
+instead = "Never open a browser window. Render with `google-chrome --headless=new`."
