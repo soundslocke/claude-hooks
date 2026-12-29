@@ -84,9 +84,11 @@ pub fn report(payload: &Payload) -> Option<String> {
     Some(format!(
         "Processes your commands started are still running, detached from this session. Nothing \
          tracks them, and no notification will come when they end:\n{}\n\
-         Stop every one, its children included, with two exceptions. Leave one that the user asked \
-         you to keep running, and tell them how to stop it. Leave one that a background task of \
-         yours still needs, and stop it when that task ends. You may not be reminded of it.{repeat}",
+         Stop every one, its children included, with three exceptions. Leave one that the user \
+         asked you to keep running, and tell them how to stop it. Leave one that a background task \
+         of yours still needs, and stop it when that task ends. You may not be reminded of it. \
+         Leave a daemon that a tool started on its own for every program to share, such as \
+         gpg-agent.{repeat}",
         list(&mut found)
     ))
 }
