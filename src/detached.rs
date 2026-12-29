@@ -102,8 +102,9 @@ pub fn report(payload: &Payload) -> Option<String> {
          started with `!` or asked you to keep running, and tell them how to stop it. Leave one \
          that a background task of yours still needs, and stop it when that task ends. You may not \
          be reminded of it. Leave what a tool started on its own: a daemon for every program to \
-         share, such as gpg-agent, or a cleanup that ends by itself, such as `git maintenance`.\
-         {repeat}",
+         share, such as gpg-agent, or a cleanup that ends by itself, such as `git maintenance`. A \
+         process can ignore a plain `kill`, so check that each one you stopped has ended, and use \
+         `kill -9` on any that has not.{repeat}",
         list(&mut found)
     ))
 }
