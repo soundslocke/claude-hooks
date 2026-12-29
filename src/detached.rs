@@ -16,7 +16,7 @@
 //! session takes another turn when the subagent ends.
 
 use std::collections::{HashMap, HashSet};
-use std::env::var_os;
+use std::env::{var, var_os};
 use std::fs::{read, read_to_string, OpenOptions};
 use std::io::Write;
 use std::os::unix::process::parent_id;
@@ -63,12 +63,21 @@ pub fn report(payload: &Payload) -> Option<String> {
         .iter()
         .map(|&pid| (pid, processes[&pid].running(uptime), read_command(pid)))
         .collect();
+    // A headless run returns only the last message, which would otherwise be
+    // about these processes and not the answer that was asked for.
+    let repeat = if var("CLAUDE_CODE_SESSION_ATTENDED").is_ok_and(|attended| attended == "0") {
+        " Only the last message of this run is returned, so end by giving your previous answer \
+         again, word for word. Add a line only for what you left running, not for what you \
+         stopped."
+    } else {
+        ""
+    };
     Some(format!(
         "Processes your commands started are still running, detached from this session. Nothing \
          tracks them, and no notification will come when they end:\n{}\n\
          Stop each one that only served your own work, its children included. Leave anything the \
          user asked for or may be using, such as a server or a browser, and tell them what is \
-         still running and how to stop it.",
+         still running and how to stop it.{repeat}",
         list(&mut found)
     ))
 }
