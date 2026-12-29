@@ -73,10 +73,12 @@ fn shell_setup() -> String {
     //
     // The trap adds up fields 14 to 17 of stat(5): the CPU time, in hundredths
     // of a second, of the shell and of every child it waited for. A stopped
-    // process may be a few hundredths short of its limit.
+    // process may be a few hundredths short of its limit. It keeps them in the
+    // positional parameters, since it runs in the command's own shell, where a
+    // variable may already be readonly or an array. Bash and zsh both read it.
     format!(
         r#"{{ ulimit -St {LIMIT_SECONDS}; ulimit -Ht {CEILING_SECONDS}; prlimit --pid $$ --core=1:; }} 2>/dev/null
-trap 'IFS=" " read -ra s < /proc/$$/stat; c=$(( s[13] + s[14] + s[15] + s[16] )); if (( c > 50 )) && l=$(ulimit -St) && (( c > l * 100 - 50 )); then echo "[cpu-limit] This command used $(( (c + 50) / 100 )) CPU seconds in total. Any one process that reached $l was stopped by the CPU limit of this session, not by a crash or a lack of memory, and a pipe hides that. If the output is complete, ignore this. If it was cut short and the work is meant to be heavy, rerun it as: ulimit -St {RAISED_SECONDS}; <command>. It goes no higher, so if it needs more, ask the user to run it in a terminal outside Claude Code. Otherwise look for a runaway loop." >&2; fi' EXIT
+trap 'IFS=" "; set -- $(< /proc/$$/stat); set -- $(( ${{14}} + ${{15}} + ${{16}} + ${{17}} )); if (( $1 > 50 )) && set -- $1 $(ulimit -St) && (( $1 > $2 * 100 - 50 )); then echo "[cpu-limit] This command used $(( ($1 + 50) / 100 )) CPU seconds in total. Any one process that reached $2 was stopped by the CPU limit of this session, not by a crash or a lack of memory, and a pipe hides that. If the output is complete, ignore this. If it was cut short and the work is meant to be heavy, rerun it as: ulimit -St {RAISED_SECONDS}; <command>. It goes no higher, so if it needs more, ask the user to run it in a terminal outside Claude Code. Otherwise look for a runaway loop." >&2; fi' EXIT
 "#
     )
 }
