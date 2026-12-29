@@ -1,0 +1,126 @@
+//! Stop hook: hand back any process the session started and lost track of.
+//!
+//! A command started with `setsid`, `nohup` or a bare `&` outlives the Bash
+//! call that started it. It is adopted by the user's service manager, leaves
+//! the session's process tree, and no notification ever comes for it. Two dummy
+//! daemons started that way were forgotten because the pid saved for each was
+//! that of `setsid`, which had already exited, and both later spun a core.
+//!
+//! Such a process still carries `CLAUDE_PID`, which Claude Code sets for the
+//! commands it runs and not for its MCP servers. One that carries this
+//! session's and is outside its tree is a stray.
+//!
+//! This holds the turn open so Claude deals with each stray, once: a process
+//! left running on purpose is not raised again.
+
+use std::collections::{HashMap, HashSet};
+use std::env::var_os;
+use std::fs::{read, read_to_string, OpenOptions};
+use std::io::Write;
+use std::os::unix::process::parent_id;
+use std::path::PathBuf;
+
+use crate::payload::Payload;
+use crate::stale_shells::{
+    descends_from, find_session, list, read_command, read_processes, read_uptime, Stat,
+};
+
+pub fn report(payload: &Payload) -> Option<String> {
+    // Set once a Stop hook has held this turn open, so this never loops.
+    if payload.stop_hook_active {
+        return None;
+    }
+    let session = find_session(parent_id())?;
+    let uptime = read_uptime()?;
+    let processes = read_processes()?;
+
+    // A pid may be reused, but not with the same start time.
+    let key = |pid: u32| format!("{pid} {}", processes[&pid].start_ticks);
+    let raised_path = raised_path();
+    let raised = raised_path
+        .as_ref()
+        .and_then(|path| read_to_string(path).ok())
+        .unwrap_or_default();
+    let mut strays = strays(&processes, session, |pid| started_by(pid, session));
+    strays.retain(|&pid| !raised.lines().any(|line| line == key(pid)));
+    if strays.is_empty() {
+        return None;
+    }
+
+    // Failing to record them only means they are raised again next turn.
+    if let Some(path) = raised_path {
+        let keys: String = strays.iter().map(|&pid| key(pid) + "\n").collect();
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(keys.as_bytes()));
+    }
+
+    let mut found: Vec<(u32, u64, String)> = strays
+        .iter()
+        .map(|&pid| (pid, processes[&pid].running(uptime), read_command(pid)))
+        .collect();
+    Some(format!(
+        "Processes your commands started are still running, detached from this session. Nothing \
+         tracks them, and no notification will come when they end:\n{}\n\
+         Stop each one that only served your own work, its children included. Leave anything the \
+         user asked for or may be using, such as a server or a browser, and tell them what is \
+         still running and how to stop it.",
+        list(&mut found)
+    ))
+}
+
+/// Processes `owned` by the session but outside its tree. A child of one is
+/// left out, since it goes with its parent.
+fn strays(processes: &HashMap<u32, Stat>, session: u32, owned: impl Fn(u32) -> bool) -> Vec<u32> {
+    let all: HashSet<u32> = processes
+        .keys()
+        .copied()
+        .filter(|&pid| pid != session && !descends_from(pid, session, processes) && owned(pid))
+        .collect();
+    all.iter()
+        .copied()
+        .filter(|pid| !all.contains(&processes[pid].ppid))
+        .collect()
+}
+
+/// Whether a process was started by a command `session` ran. Another user's
+/// environment is unreadable, and is never the session's.
+fn started_by(pid: u32, session: u32) -> bool {
+    let marker = format!("CLAUDE_PID={session}");
+    read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+        environ
+            .split(|&byte| byte == 0)
+            .any(|variable| variable == marker.as_bytes())
+    })
+}
+
+/// The processes already raised, by pid and start time. The runtime directory
+/// is private to the user, unlike /tmp, and is emptied at logout. None on a
+/// system without one.
+fn raised_path() -> Option<PathBuf> {
+    var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("claude-hooks-detached"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_only_what_the_session_lost_track_of() {
+        let stat = |ppid| Stat {
+            comm: String::new(),
+            ppid,
+            start_ticks: 0,
+        };
+        let processes = HashMap::from([
+            (10, stat(1)),  // the session
+            (20, stat(10)), // a background task, which it tracks
+            (30, stat(2)),  // a detached daemon
+            (31, stat(30)), // and its worker
+            (40, stat(2)),  // another session's daemon
+        ]);
+        assert_eq!(strays(&processes, 10, |pid| pid != 40), [30]);
+    }
+}

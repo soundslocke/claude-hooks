@@ -15,6 +15,11 @@ rather than slow. Both are read from `/proc` (Linux only). It also flags a
 scratchpad holding over 2 GiB of RAM-backed `/tmp`. That walk runs only when
 `/proc/meminfo`'s Shmem is itself over 2 GiB.
 
+Stop also holds the turn open, once per process, when a command left something
+running outside the session's process tree, as `setsid`, `nohup` or a bare `&`
+does. Claude is told to stop it, or to tell the user why it stays. These are
+found by the `CLAUDE_PID` they inherited.
+
 | Guard | Tools | Denies |
 |---|---|---|
 | `commit-msg` | Bash, Monitor | `git commit` messages that break the project format or carry a session link |

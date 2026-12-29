@@ -7,6 +7,8 @@ use serde_json::{from_str, Value};
 #[derive(Default)]
 pub struct Payload {
     pub hook_event_name: String,
+    /// On Stop, whether a Stop hook has already held this turn open.
+    pub stop_hook_active: bool,
     pub session_id: String,
     pub tool_name: String,
     pub command: String,
@@ -45,6 +47,10 @@ impl Payload {
 
         Some(Payload {
             hook_event_name: text(&value, "hook_event_name"),
+            stop_hook_active: value
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or_default(),
             session_id: text(&value, "session_id"),
             tool_name: text(&value, "tool_name"),
             command: text(input, "command"),

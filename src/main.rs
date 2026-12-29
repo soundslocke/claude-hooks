@@ -1,13 +1,15 @@
 //! Claude Code hooks. Reads the payload on stdin. On PreToolUse it runs the
 //! guards that apply to the tool and prints a deny decision when one objects,
 //! or else an ask decision when a confirm guard wants the user's consent.
-//! On Stop it tells the user about shells the session has left running and a
-//! scratchpad holding gigabytes of RAM-backed /tmp.
+//! On Stop it has Claude deal with processes the session lost track of, then
+//! tells the user about shells it has left running and a scratchpad holding
+//! gigabytes of RAM-backed /tmp.
 
 mod branch_upstream;
 mod bulk_output;
 mod command_rules;
 mod commit_msg;
+mod detached;
 mod emdash;
 mod meminfo;
 mod memory_headroom;
@@ -33,6 +35,7 @@ use branch_upstream::check as branch_upstream_check;
 use bulk_output::check as bulk_output_check;
 use command_rules::check as command_rules_check;
 use commit_msg::check as commit_msg_check;
+use detached::report as detached_report;
 use emdash::check as emdash_check;
 use memory_headroom::check as memory_headroom_check;
 use memory_write::{check as memory_write_check, check_bash as memory_write_check_bash};
@@ -79,6 +82,12 @@ fn main() {
     };
 
     if payload.hook_event_name == "Stop" {
+        // Blocking hands the reason to Claude. The turn ends with another Stop,
+        // and the reports for the user wait for that one.
+        if let Some(reason) = detached_report(&payload) {
+            println!("{}", json!({ "decision": "block", "reason": reason }));
+            return;
+        }
         let reports: Vec<String> = [stale_shells_report(), scratch_usage_report(&payload)]
             .into_iter()
             .flatten()

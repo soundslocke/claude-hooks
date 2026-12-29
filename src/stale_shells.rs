@@ -40,22 +40,12 @@ pub fn report() -> Option<String> {
     let session = find_session(parent_id())?;
     let uptime = read_uptime()?;
 
-    let mut processes: HashMap<u32, Stat> = HashMap::new();
-    for entry in read_dir("/proc").ok()?.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
-            continue;
-        };
-        if let Some(stat) = read_stat(pid) {
-            processes.insert(pid, stat);
-        }
-    }
-    let elapsed =
-        |stat: &Stat| (uptime - stat.start_ticks as f64 / TICKS_PER_SECOND).max(0.0) as u64;
+    let processes = read_processes()?;
 
     let mut shells: Vec<(u32, u64, String)> = Vec::new();
     let mut searches: Vec<(u32, u64, String)> = Vec::new();
     for (&pid, stat) in &processes {
-        let running = elapsed(stat);
+        let running = stat.running(uptime);
         if stat.ppid == session && running > THRESHOLD_MINUTES * 60 {
             let command = read_command(pid);
             if !IGNORED.iter().any(|ignored| command.contains(ignored)) {
@@ -93,7 +83,7 @@ pub fn report() -> Option<String> {
 }
 
 /// One line per process, by pid.
-fn list(found: &mut [(u32, u64, String)]) -> String {
+pub fn list(found: &mut [(u32, u64, String)]) -> String {
     found.sort_unstable_by_key(|(pid, _, _)| *pid);
     found
         .iter()
@@ -125,7 +115,7 @@ fn task(mut pid: u32, command: String, processes: &HashMap<u32, Stat>) -> String
 }
 
 /// Whether `ancestor` is among `pid`'s parents.
-fn descends_from(mut pid: u32, ancestor: u32, processes: &HashMap<u32, Stat>) -> bool {
+pub fn descends_from(mut pid: u32, ancestor: u32, processes: &HashMap<u32, Stat>) -> bool {
     // Bounded, in case a pid is reused into a cycle mid-walk.
     for _ in 0..64 {
         let Some(stat) = processes.get(&pid) else {
@@ -157,7 +147,7 @@ fn is_search(comm: &str, command: &str) -> bool {
 }
 
 /// The nearest ancestor named `claude`, which is the session that ran this hook.
-fn find_session(mut pid: u32) -> Option<u32> {
+pub fn find_session(mut pid: u32) -> Option<u32> {
     while pid > 1 {
         let comm = read_to_string(format!("/proc/{pid}/comm")).ok()?;
         if comm.trim_end() == "claude" {
@@ -168,7 +158,20 @@ fn find_session(mut pid: u32) -> Option<u32> {
     None
 }
 
-fn read_uptime() -> Option<f64> {
+/// Every process running now, by pid.
+pub fn read_processes() -> Option<HashMap<u32, Stat>> {
+    let entries = read_dir("/proc").ok()?.flatten();
+    Some(
+        entries
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse().ok()?;
+                Some((pid, read_stat(pid)?))
+            })
+            .collect(),
+    )
+}
+
+pub fn read_uptime() -> Option<f64> {
     read_to_string("/proc/uptime")
         .ok()?
         .split_whitespace()
@@ -178,7 +181,7 @@ fn read_uptime() -> Option<f64> {
 }
 
 /// The full command line, arguments joined by spaces like `ps -o args`.
-fn read_command(pid: u32) -> String {
+pub fn read_command(pid: u32) -> String {
     let raw = read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     String::from_utf8_lossy(&raw)
         .split('\0')
@@ -187,10 +190,17 @@ fn read_command(pid: u32) -> String {
         .join(" ")
 }
 
-struct Stat {
-    comm: String,
-    ppid: u32,
-    start_ticks: u64,
+pub struct Stat {
+    pub comm: String,
+    pub ppid: u32,
+    pub start_ticks: u64,
+}
+
+impl Stat {
+    /// Seconds since the process started, given the system's uptime.
+    pub fn running(&self, uptime: f64) -> u64 {
+        (uptime - self.start_ticks as f64 / TICKS_PER_SECOND).max(0.0) as u64
+    }
 }
 
 fn read_stat(pid: u32) -> Option<Stat> {
