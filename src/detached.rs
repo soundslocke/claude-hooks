@@ -11,7 +11,9 @@
 //! session's and is outside its tree is a stray.
 //!
 //! This holds the turn open so Claude deals with each stray, once: a process
-//! left running on purpose is not raised again.
+//! left running on purpose is not raised again. It waits while a subagent is
+//! still working, since the stray may be a server that subagent is using. The
+//! session takes another turn when the subagent ends.
 
 use std::collections::{HashMap, HashSet};
 use std::env::var_os;
@@ -27,7 +29,7 @@ use crate::stale_shells::{
 
 pub fn report(payload: &Payload) -> Option<String> {
     // Set once a Stop hook has held this turn open, so this never loops.
-    if payload.stop_hook_active {
+    if payload.stop_hook_active || payload.agents_running {
         return None;
     }
     let session = find_session(parent_id())?;
