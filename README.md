@@ -23,13 +23,13 @@ still working, since it may be using one of them.
 
 On SessionStart it caps every process a Bash command starts at 2 minutes of CPU
 time, through `CLAUDE_ENV_FILE`. The kernel enforces it, so it also stops a
-runaway inside a program and one that was detached and forgotten. Time spent
-idle does not count. A command known to need more raises its own limit, up to an
-hour: `ulimit -St 3600; <command>`. A command that used enough CPU to have hit
-the limit ends with a `[cpu-limit]` note saying so, since a process stopped
-inside a pipe otherwise leaves no trace. One that sets its own `EXIT` trap or
-ends in `exec` loses the note. So that a stopped process ends at once, crashes
-leave no core dump or crash report, unless the command starts with
+runaway inside a program and one that was detached and forgotten. Threads add
+up, and time spent idle does not count. A command known to need more raises its
+own limit, up to an hour: `ulimit -St 3600; <command>`. A command that used
+enough CPU to have hit the limit ends with a `[cpu-limit]` note saying so, since
+a process stopped inside a pipe otherwise leaves no trace. One that sets its own
+`EXIT` trap or ends in `exec` loses the note. So that a stopped process ends at
+once, crashes leave no core dump or crash report, unless the command starts with
 `ulimit -Sc unlimited;`.
 
 | Guard | Tools | Denies |

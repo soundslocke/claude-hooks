@@ -49,15 +49,16 @@ pub fn install() -> Option<String> {
     }
     Some(format!(
         "Every process a Bash command starts is stopped after {LIMIT_SECONDS} seconds of CPU \
-         time, detached ones included. Time spent idle does not count. It shows as \"CPU time \
-         limit exceeded\", exit 152 or signal 24, and the shell prints a [cpu-limit] note. That is \
-         this limit, not a crash or a lack of memory. A command that sets its own EXIT trap or \
-         ends in `exec` prints no note, so a process stopped inside its pipe passes for a \
-         success. If the work was meant to be heavy, such as a dev server, a large build or a \
-         full test suite in one process, rerun it as `ulimit -St {RAISED_SECONDS}; <command>`. If \
-         not, it is a runaway loop: find its cause before running it again. The same setup turns \
-         off core dumps and crash reports. To debug a crash, start the command with \
-         `ulimit -Sc unlimited;`."
+         time, detached ones included. Threads add up, and time spent idle does not count. It \
+         shows as \"CPU time limit exceeded\", exit 152 or signal 24, and the shell prints a \
+         [cpu-limit] note. That is this limit, not a crash or a lack of memory. A command that \
+         sets its own EXIT trap or ends in `exec` prints no note, so a process stopped inside its \
+         pipe passes for a success. If the work was meant to be heavy, such as a dev server, a \
+         large build or a full test suite in one process, rerun it as \
+         `ulimit -St {RAISED_SECONDS}; <command>`. It goes no higher, so ask the user to run a job \
+         that needs more. If it was not, it is a runaway loop: find its cause before running it \
+         again. The same setup turns off core dumps and crash reports. To debug a crash, start the \
+         command with `ulimit -Sc unlimited;`."
     ))
 }
 
@@ -72,7 +73,7 @@ fn shell_setup() -> String {
     // process may be a few hundredths short of its limit.
     format!(
         r#"prlimit --pid $$ --core=1: --cpu={LIMIT_SECONDS}:{CEILING_SECONDS} 2>/dev/null || ulimit -St {LIMIT_SECONDS}
-trap 'IFS=" " read -ra s < /proc/$$/stat; c=$(( s[13] + s[14] + s[15] + s[16] )); if (( c > 50 )) && l=$(ulimit -St) && (( c > l * 100 - 50 )); then echo "[cpu-limit] This command used $(( (c + 50) / 100 )) CPU seconds in total. Any one process that reached $l was stopped by the CPU limit of this session, not by a crash or a lack of memory, and a pipe hides that. If the output is complete, ignore this. If it was cut short and the work is meant to be heavy, rerun it as: ulimit -St {RAISED_SECONDS}; <command>. Otherwise look for a runaway loop." >&2; fi' EXIT
+trap 'IFS=" " read -ra s < /proc/$$/stat; c=$(( s[13] + s[14] + s[15] + s[16] )); if (( c > 50 )) && l=$(ulimit -St) && (( c > l * 100 - 50 )); then echo "[cpu-limit] This command used $(( (c + 50) / 100 )) CPU seconds in total. Any one process that reached $l was stopped by the CPU limit of this session, not by a crash or a lack of memory, and a pipe hides that. If the output is complete, ignore this. If it was cut short and the work is meant to be heavy, rerun it as: ulimit -St {RAISED_SECONDS}; <command>. It goes no higher, so ask the user to run a job that needs more. Otherwise look for a runaway loop." >&2; fi' EXIT
 "#
     )
 }
