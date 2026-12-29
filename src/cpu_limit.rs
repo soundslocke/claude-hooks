@@ -15,7 +15,8 @@
 //! A stopped process must not pass for a crash or, worse, a success. Bash names
 //! the signal, but not for a process piped into another: `suite | tail` prints
 //! nothing and exits 0. So the shell also explains the limit as it exits,
-//! whenever the command used enough CPU to have reached it.
+//! whenever the command used enough CPU to have reached it. A command that sets
+//! its own EXIT trap or ends in `exec` drops that note, so Claude is told.
 
 use std::env::var_os;
 use std::fs::{read_to_string, OpenOptions};
@@ -50,10 +51,11 @@ pub fn install() -> Option<String> {
         "Every process a Bash command starts is stopped after {LIMIT_SECONDS} seconds of CPU \
          time, detached ones included. Time spent idle does not count. It shows as \"CPU time \
          limit exceeded\", exit 152 or signal 24, and the shell prints a [cpu-limit] note. That is \
-         this limit, not a crash or a lack of memory. If the work was meant to be heavy, such as \
-         a dev server, a large build or a full test suite in one process, rerun it as \
-         `ulimit -St {RAISED_SECONDS}; <command>`. If not, it is a runaway loop: find its cause \
-         before running it again."
+         this limit, not a crash or a lack of memory. A command that sets its own EXIT trap or \
+         ends in `exec` prints no note, so a process stopped inside its pipe passes for a \
+         success. If the work was meant to be heavy, such as a dev server, a large build or a \
+         full test suite in one process, rerun it as `ulimit -St {RAISED_SECONDS}; <command>`. If \
+         not, it is a runaway loop: find its cause before running it again."
     ))
 }
 

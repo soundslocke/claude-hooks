@@ -27,7 +27,8 @@ runaway inside a program and one that was detached and forgotten. Time spent
 idle does not count. A command known to need more raises its own limit, up to an
 hour: `ulimit -St 3600; <command>`. A command that used enough CPU to have hit
 the limit ends with a `[cpu-limit]` note saying so, since a process stopped
-inside a pipe otherwise leaves no trace.
+inside a pipe otherwise leaves no trace. One that sets its own `EXIT` trap or
+ends in `exec` loses the note.
 
 | Guard | Tools | Denies |
 |---|---|---|
