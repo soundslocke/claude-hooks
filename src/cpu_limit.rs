@@ -19,7 +19,7 @@
 //! its own EXIT trap or ends in `exec` drops that note, so Claude is told.
 
 use std::env::var_os;
-use std::fs::{read_to_string, OpenOptions};
+use std::fs::{metadata, read_to_string, OpenOptions};
 use std::io::Write;
 
 /// CPU seconds before a process is sent SIGXCPU, which ends it unless it
@@ -34,8 +34,10 @@ const RAISED_SECONDS: u32 = 3600;
 const CEILING_SECONDS: u32 = RAISED_SECONDS + 60;
 
 /// Sets the limit for the session's commands. Returns what Claude should know
-/// about it, or None when the limit could not be set.
+/// about it, or None when the limit could not be set. The note on a stop needs
+/// /proc, so on a system without it no limit is set either.
 pub fn install() -> Option<String> {
+    metadata("/proc/self/stat").ok()?;
     let path = var_os("CLAUDE_ENV_FILE")?;
     let setup = shell_setup();
     // A session starts again each time it is resumed, cleared or compacted.
