@@ -11,6 +11,11 @@
 //!
 //! Claude Code runs the contents of `CLAUDE_ENV_FILE` in the shell before each
 //! Bash command, a subagent's included, so the limit is set there.
+//!
+//! A stopped process must not pass for a crash or, worse, a success. Bash names
+//! the signal, but not for a process piped into another: `suite | tail` prints
+//! nothing and exits 0. So the shell also explains the limit as it exits,
+//! whenever the command used enough CPU to have reached it.
 
 use std::env::var_os;
 use std::fs::{read_to_string, OpenOptions};
@@ -20,36 +25,68 @@ use std::io::Write;
 /// chooses otherwise. Set well above routine work: a worker of a large parallel
 /// test suite needs an estimated 30 to 40.
 const LIMIT_SECONDS: u32 = 120;
-/// CPU seconds before the kernel kills it outright, and the most a command can
-/// raise its own limit to.
-const CEILING_SECONDS: u32 = 3600;
+/// What a command that needs more is told to raise its limit to.
+const RAISED_SECONDS: u32 = 3600;
+/// CPU seconds before the kernel kills a process outright. Above the raised
+/// limit, since a process that reaches both at once is only reported as
+/// `Killed`, which reads as running out of memory.
+const CEILING_SECONDS: u32 = RAISED_SECONDS + 60;
 
 /// Sets the limit for the session's commands. Returns what Claude should know
 /// about it, or None when the limit could not be set.
 pub fn install() -> Option<String> {
     let path = var_os("CLAUDE_ENV_FILE")?;
-    // A core limit of one byte tells the kernel to skip the crash handler.
-    // Ubuntu's took several seconds more to end a process. `ulimit` counts in
-    // kilobytes, so it cannot set that.
-    let line = format!(
-        "prlimit --pid $$ --core=1: --cpu={LIMIT_SECONDS}:{CEILING_SECONDS} 2>/dev/null \
-         || ulimit -St {LIMIT_SECONDS}\n"
-    );
+    let setup = shell_setup();
     // A session starts again each time it is resumed, cleared or compacted.
-    if !read_to_string(&path).is_ok_and(|current| current.contains(&line)) {
+    if !read_to_string(&path).is_ok_and(|current| current.contains(&setup)) {
         OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut file| file.write_all(line.as_bytes()))
+            .and_then(|mut file| file.write_all(setup.as_bytes()))
             .ok()?;
     }
     Some(format!(
         "Every process a Bash command starts is stopped after {LIMIT_SECONDS} seconds of CPU \
-         time, detached ones included. Time spent idle does not count. It exits 152 with \"CPU \
-         time limit exceeded\". Take that as a runaway loop and find its cause before running it \
-         again. Only for work known to need more, such as a dev server, a large build or a full \
-         test suite in one process, raise the limit for that one command: \
-         `ulimit -St {CEILING_SECONDS}; <command>`."
+         time, detached ones included. Time spent idle does not count. It shows as \"CPU time \
+         limit exceeded\", exit 152 or signal 24, and the shell prints a [cpu-limit] note. That is \
+         this limit, not a crash or a lack of memory. If the work was meant to be heavy, such as \
+         a dev server, a large build or a full test suite in one process, rerun it as \
+         `ulimit -St {RAISED_SECONDS}; <command>`. If not, it is a runaway loop: find its cause \
+         before running it again."
     ))
+}
+
+/// The shell code run before each command.
+fn shell_setup() -> String {
+    // A core limit of one byte tells the kernel to skip the crash handler.
+    // Ubuntu's took several seconds more to end a process. `ulimit` counts in
+    // kilobytes, so it cannot set that.
+    //
+    // The trap adds up fields 14 to 17 of stat(5): the CPU time, in hundredths
+    // of a second, of the shell and of every child it waited for. A stopped
+    // process may be a few hundredths short of its limit.
+    format!(
+        r#"prlimit --pid $$ --core=1: --cpu={LIMIT_SECONDS}:{CEILING_SECONDS} 2>/dev/null || ulimit -St {LIMIT_SECONDS}
+trap 'IFS=" " read -ra s < /proc/$$/stat; c=$(( s[13] + s[14] + s[15] + s[16] )); if (( c > 50 )) && l=$(ulimit -St) && (( c > l * 100 - 50 )); then echo "[cpu-limit] This command used $(( (c + 50) / 100 )) CPU seconds in total. Any one process that reached $l was stopped by the CPU limit of this session, not by a crash or a lack of memory, and a pipe hides that. If the output is complete, ignore this. If it was cut short and the work is meant to be heavy, rerun it as: ulimit -St {RAISED_SECONDS}; <command>. Otherwise look for a runaway loop." >&2; fi' EXIT
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn explains_a_stop_that_a_pipe_hides() {
+        let run = |command: &str| {
+            let script = format!("{}ulimit -St 1; {command}", shell_setup());
+            let output = Command::new("bash").args(["-c", &script]).output().unwrap();
+            String::from_utf8(output.stderr).unwrap()
+        };
+        assert!(run("yes > /dev/null | tail -n 1").contains("[cpu-limit]"));
+        assert_eq!(run("echo done | tail -n 1"), "");
+    }
 }
