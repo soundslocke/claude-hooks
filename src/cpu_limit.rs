@@ -67,13 +67,14 @@ pub fn install() -> Option<String> {
 fn shell_setup() -> String {
     // A core limit of one byte tells the kernel to skip the crash handler.
     // Ubuntu's took several seconds more to end a process. `ulimit` counts in
-    // kilobytes, so it cannot set that.
+    // kilobytes, so it cannot set that. `prlimit` fails where dumps are already
+    // off for good, so the CPU limits must not depend on it.
     //
     // The trap adds up fields 14 to 17 of stat(5): the CPU time, in hundredths
     // of a second, of the shell and of every child it waited for. A stopped
     // process may be a few hundredths short of its limit.
     format!(
-        r#"prlimit --pid $$ --core=1: --cpu={LIMIT_SECONDS}:{CEILING_SECONDS} 2>/dev/null || ulimit -St {LIMIT_SECONDS}
+        r#"{{ ulimit -St {LIMIT_SECONDS}; ulimit -Ht {CEILING_SECONDS}; prlimit --pid $$ --core=1:; }} 2>/dev/null
 trap 'IFS=" " read -ra s < /proc/$$/stat; c=$(( s[13] + s[14] + s[15] + s[16] )); if (( c > 50 )) && l=$(ulimit -St) && (( c > l * 100 - 50 )); then echo "[cpu-limit] This command used $(( (c + 50) / 100 )) CPU seconds in total. Any one process that reached $l was stopped by the CPU limit of this session, not by a crash or a lack of memory, and a pipe hides that. If the output is complete, ignore this. If it was cut short and the work is meant to be heavy, rerun it as: ulimit -St {RAISED_SECONDS}; <command>. It goes no higher, so ask the user to run a job that needs more. Otherwise look for a runaway loop." >&2; fi' EXIT
 "#
     )
