@@ -82,7 +82,8 @@ pub fn report(payload: &Payload) -> Option<String> {
          tracks them, and no notification will come when they end:\n{}\n\
          Stop each one that only served your own work, its children included. Leave anything the \
          user asked for or may be using, such as a server or a browser, and tell them what is \
-         still running and how to stop it.{repeat}",
+         still running and how to stop it. If one of your background tasks still needs one, leave \
+         it and stop it when that task ends. None of these will be raised again.{repeat}",
         list(&mut found)
     ))
 }
