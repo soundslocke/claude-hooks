@@ -27,7 +27,7 @@ use std::io::Write;
 /// worker of a large parallel test suite needs an estimated 30 to 40.
 const LIMIT_SECONDS: u32 = 120;
 /// What a command that needs more is told to raise its limit to.
-pub const RAISED_SECONDS: u32 = 3600;
+const RAISED_SECONDS: u32 = 3600;
 /// CPU seconds before the kernel kills a process outright. Above the raised
 /// limit, since a process that reaches both at once is only reported as
 /// `Killed`, which reads as running out of memory.
@@ -54,8 +54,8 @@ pub fn install() -> Option<String> {
          time limit exceeded\", exit 152 or signal 24, and the shell prints a [cpu-limit] note. \
          That is this limit, not a crash or a lack of memory. A command that \
          sets its own EXIT trap or ends in `exec` prints no note, so a process stopped inside its \
-         pipe passes for a success. If the work was meant to be heavy, such as a dev server, a \
-         large build or a full test suite in one process, rerun it as \
+         pipe passes for a success. If the work was meant to be heavy, such as a large \
+         build or a full test suite in one process, rerun it as \
          `ulimit -St {RAISED_SECONDS}; <command>`. It goes no higher, so ask the user to run a job \
          that needs more. If it was not, it is a runaway loop: find its cause before running it \
          again. The same setup turns off core dumps and crash reports. To debug a crash, start the \

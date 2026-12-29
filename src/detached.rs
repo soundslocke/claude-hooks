@@ -23,7 +23,6 @@ use std::io::Write;
 use std::os::unix::process::parent_id;
 use std::path::PathBuf;
 
-use crate::cpu_limit::RAISED_SECONDS;
 use crate::payload::Payload;
 use crate::stale_shells::{
     descends_from, find_session, list, read_command, read_processes, read_uptime, task, Stat,
@@ -85,13 +84,9 @@ pub fn report(payload: &Payload) -> Option<String> {
     Some(format!(
         "Processes your commands started are still running, detached from this session. Nothing \
          tracks them, and no notification will come when they end:\n{}\n\
-         Stop each one that only served your own work, its children included. If one of your \
-         background tasks still needs one, leave it and stop it when that task ends. You may not \
-         be reminded of it. Leave anything the user asked for or may be using, such as a server or \
-         a browser. It keeps the CPU limit of the command that started it, so raise that with \
-         `prlimit --pid <pid> --cpu={RAISED_SECONDS}:`, for each of its children too. Tell the \
-         user what is still running, how to stop it, and that it ends after {RAISED_SECONDS} \
-         seconds of CPU time.{repeat}",
+         Stop every one, its children included, with two exceptions. Leave one that the user asked \
+         you to keep running, and tell them how to stop it. Leave one that a background task of \
+         yours still needs, and stop it when that task ends. You may not be reminded of it.{repeat}",
         list(&mut found)
     ))
 }
