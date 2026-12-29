@@ -26,6 +26,7 @@ use std::path::Path;
 
 use crate::payload::Payload;
 use crate::script::{has_stdin, home, is_partial, launch, locate, plain, scripts, tighter, Script};
+use crate::RETRY;
 
 /// Under the Bash tool's two minutes, so `timeout` kills a search first.
 pub const MAX_SECONDS: f64 = 110.0;
@@ -266,11 +267,10 @@ fn check_script(script: &Script, home: Option<&Path>) -> Option<String> {
 fn stdin_reason(program: &str) -> String {
     format!(
         "DENIED: `{program}` with no path reads stdin.
+{RETRY}
 
-Given no path, rg, ag, ack and a plain grep search stdin whenever it is a pipe
-or a file, and a shell's stdin can be a pipe that never closes. The search then
-waits forever and prints nothing. Name what to search, `.` for the working
-directory:
+Name what to search, `.` for the working directory, or it can wait on stdin
+forever:
     rg -n 'pattern' ."
     )
 }
@@ -278,11 +278,9 @@ directory:
 fn broad_reason(program: &str, root: &str) -> String {
     format!(
         "DENIED: `{program}` over `{root}` without `timeout`.
+{RETRY}
 
-A walk of the filesystem root or the home directory can take many minutes, and
-the Bash tool moves a command still running at two minutes to the background
-instead of killing it, where it runs on unseen. Search the subdirectory you
-mean, or bound the walk under `timeout` of at most {MAX_SECONDS} seconds:
+Search the subdirectory you mean, or put `timeout` of at most {MAX_SECONDS} seconds in front:
     timeout 60 find / -name 'pattern'"
     )
 }

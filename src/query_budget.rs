@@ -29,6 +29,7 @@ use regex::Regex;
 use crate::payload::Payload;
 use crate::script::{launch, plain, scripts, skip_options, tighter, Launch};
 use crate::shell::basename;
+use crate::RETRY;
 
 pub const MAX_SECONDS: f64 = 120.0;
 
@@ -65,33 +66,31 @@ static LEADING: LazyLock<Regex> =
 static FIRST_WORDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(\w+)(?:\s+(\w+))?").unwrap());
 
-const REPL: &str = "DENIED: `artisan tinker` without `--execute`.
+const REPL: &str = "DENIED: `artisan tinker` without `--execute`.";
 
-Without `--execute` tinker opens its REPL, and given a file it runs the file and
-then waits in the REPL on stdin. Piped into `tail` or `head`, that shell never
-exits. Pass the code inline instead:
+const REPL_FIX: &str = "Pass the code inline, since a REPL or a file leaves the shell waiting on stdin:
     timeout 120 php artisan tinker --execute 'DB::statement(\"SET SESSION max_statement_time=120\"); ...'";
 
-const UNBOUNDED: &str = "DENIED: unbounded ad-hoc query.
+const UNBOUNDED: &str = "DENIED: tinker, mysql and mariadb need two time limits.";
 
-No query may run longer than two minutes without the user's explicit approval.
-Bound both ends:
-  - the client: run it under `timeout 120` (or less), so the shell cannot hang;
-  - the server: killing the client does not stop MariaDB, so also set
-    `SET SESSION max_statement_time=120` first (tinker: a
-    `DB::statement(...)` before the queries; mysql: `--init-command=...`),
-    or put `/*+ MAX_EXECUTION_TIME(120000) */` right after each SELECT.";
+const UNBOUNDED_FIX: &str = "Set both, even when the code runs no query:
+  - client: `timeout 120` in front of the command;
+  - server, which runs on after the client is killed:
+      tinker: begin the code with `DB::statement(\"SET SESSION max_statement_time=120\");`
+      mysql: add `--init-command='SET SESSION max_statement_time=120'`";
 
-const UNBOUNDED_MCP: &str = "DENIED: database-query without an execution time limit.
+const UNBOUNDED_MCP: &str = "DENIED: database-query without a time limit.";
 
-No query may run longer than two minutes without the user's explicit approval.
-Put the MariaDB hint right after SELECT, for example:
-    SELECT /*+ MAX_EXECUTION_TIME(120000) */ COUNT(*) FROM orders WHERE ...
-SHOW, DESCRIBE and a plain EXPLAIN need no hint.";
+const UNBOUNDED_MCP_FIX: &str = "Put the hint right after each SELECT:
+    SELECT /*+ MAX_EXECUTION_TIME(120000) */ COUNT(*) FROM orders WHERE ...";
 
-const APPROVAL: &str = "If the query may genuinely need longer, estimate its cost (EXPLAIN, row
-counts) and ask the user first. Once they approve, ask them to run it with the
-`!` prefix rather than raising the bound here.";
+const APPROVAL: &str =
+    "120 seconds is the most allowed. Only if a query really needs longer, estimate
+its cost (EXPLAIN, row counts) and ask the user to run it with the `!` prefix.";
+
+fn reason(denied: &str, fix: &str) -> String {
+    format!("{denied}\n{RETRY}\n\n{fix}\n\n{APPROVAL}")
+}
 
 pub fn check(payload: &Payload) -> Option<String> {
     let command = &payload.command;
@@ -112,7 +111,7 @@ pub fn check(payload: &Payload) -> Option<String> {
                 continue;
             };
             match client(&run) {
-                Some(Client::Repl) => return Some(format!("{REPL}\n\n{APPROVAL}")),
+                Some(Client::Repl) => return Some(reason(REPL, REPL_FIX)),
                 Some(Client::Query) => {
                     queries = true;
                     client_bounded &= tighter(script.timeout, run.timeout)
@@ -125,7 +124,7 @@ pub fn check(payload: &Payload) -> Option<String> {
     if !queries || (client_bounded && server_bounded(command)) {
         return None;
     }
-    Some(format!("{UNBOUNDED}\n\n{APPROVAL}"))
+    Some(reason(UNBOUNDED, UNBOUNDED_FIX))
 }
 
 /// The program `run` starts in a container, past the container's or service's
@@ -194,7 +193,7 @@ pub fn check_mcp_query(payload: &Payload) -> Option<String> {
     if !executes || hint_bounded(&sql) {
         return None;
     }
-    Some(format!("{UNBOUNDED_MCP}\n\n{APPROVAL}"))
+    Some(reason(UNBOUNDED_MCP, UNBOUNDED_MCP_FIX))
 }
 
 /// Every server-side limit in the command is within budget, and there is one.

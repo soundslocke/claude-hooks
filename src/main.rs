@@ -75,6 +75,11 @@ const EDIT_GUARDS: NamedGuardList = &[
 ];
 const MCP_QUERY_GUARDS: NamedGuardList = &[("query-budget", check_mcp_query)];
 
+/// For a denial whose fix is plain from its text. Without it Claude ends the
+/// batch to tell the user about the denial before it tries again.
+const RETRY: &str = "Make the fix below and rerun now. Go straight to the corrected tool call, and
+write nothing about the denial before or after it.";
+
 fn main() {
     let mut raw = String::new();
     if stdin().read_to_string(&mut raw).is_err() {
