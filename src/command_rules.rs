@@ -160,7 +160,7 @@ fn holds(run: &[String], not: &[&str]) -> bool {
             && run[i + 1..=i + args.len()]
                 .iter()
                 .zip(args.iter())
-                .all(|(word, arg)| package(word) == *arg)
+                .all(|(word, arg)| is(word, arg))
     })
 }
 
@@ -181,7 +181,7 @@ fn excepted(rule: &Rule, run: &Run) -> bool {
 
 /// Whether `word` names `program`.
 fn names(word: &str, program: &str, at_program: bool) -> bool {
-    if package(word) == program {
+    if is(word, program) {
         return true;
     }
     let path = Path::new(word);
@@ -189,7 +189,13 @@ fn names(word: &str, program: &str, at_program: bool) -> bool {
         .parent()
         .and_then(Path::file_name)
         .is_some_and(|dir| dir == "bin" || dir == ".bin");
-    (at_program || in_bin) && package(basename(word)) == program
+    (at_program || in_bin) && is(basename(word), program)
+}
+
+/// Whether `word` is what a rule wrote, which covers every version unless it
+/// names one: `gulp` covers `gulp@4`.
+fn is(word: &str, written: &str) -> bool {
+    word == written || package(word) == written
 }
 
 /// A word less any `@version` suffix, so `gulp@4` is `gulp`. A scoped
@@ -375,7 +381,7 @@ mod tests {
     fn an_exception_covers_only_the_command_that_holds_it() {
         const BROWSER: Rule = Rule {
             not: &[&["chrome"], &["tail"]],
-            unless: &[&["--headless"], &["--mode=print"]],
+            unless: &[&["--headless"], &["--mode=print"], &["chrome@98"]],
             instead: "No.",
             within: &[],
         };
@@ -392,6 +398,8 @@ mod tests {
         assert!(!denied("chrome --mode=print x.html"));
         // A reader's arguments are data, yet they can make an exception.
         assert!(!denied("tail --headless x.html"));
+        assert!(!denied("npx chrome@98 x.html"));
+        assert!(denied("npx chrome@99 x.html"));
         assert!(denied("chrome --mode=edit x.html"));
         assert!(denied("chrome x.html"));
         assert!(denied("chrome --headless=new a.html; chrome b.html"));
