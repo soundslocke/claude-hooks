@@ -20,6 +20,12 @@ running outside the session's process tree, as `setsid`, `nohup` or a bare `&`
 does. Claude is told to stop it, or to tell the user why it stays. These are
 found by the `CLAUDE_PID` they inherited.
 
+On SessionStart it caps every process a Bash command starts at 2 minutes of CPU
+time, through `CLAUDE_ENV_FILE`. The kernel enforces it, so it also stops a
+runaway inside a program and one that was detached and forgotten. Time spent
+idle does not count. A command known to need more raises its own limit, up to an
+hour: `ulimit -St 3600; <command>`.
+
 | Guard | Tools | Denies |
 |---|---|---|
 | `commit-msg` | Bash, Monitor | `git commit` messages that break the project format or carry a session link |
@@ -50,8 +56,8 @@ binary matches the current build.
 
 `~/.claude/settings.json` points the PreToolUse matcher
 `Bash|Monitor|Write|Edit|MultiEdit|mcp__laravel-boost__database-query` and the
-Stop hook at that path. Pass a guard name as the only argument to try just that
-guard by hand.
+SessionStart and Stop hooks at that path. Pass a guard name as the only argument
+to try just that guard by hand.
 
 ## Command rules
 

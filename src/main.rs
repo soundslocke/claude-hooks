@@ -1,6 +1,7 @@
 //! Claude Code hooks. Reads the payload on stdin. On PreToolUse it runs the
 //! guards that apply to the tool and prints a deny decision when one objects,
 //! or else an ask decision when a confirm guard wants the user's consent.
+//! On SessionStart it caps the CPU time of what the session's commands start.
 //! On Stop it has Claude deal with processes the session lost track of, then
 //! tells the user about shells it has left running and a scratchpad holding
 //! gigabytes of RAM-backed /tmp.
@@ -9,6 +10,7 @@ mod branch_upstream;
 mod bulk_output;
 mod command_rules;
 mod commit_msg;
+mod cpu_limit;
 mod detached;
 mod emdash;
 mod meminfo;
@@ -35,6 +37,7 @@ use branch_upstream::check as branch_upstream_check;
 use bulk_output::check as bulk_output_check;
 use command_rules::check as command_rules_check;
 use commit_msg::check as commit_msg_check;
+use cpu_limit::install as install_cpu_limit;
 use detached::report as detached_report;
 use emdash::check as emdash_check;
 use memory_headroom::check as memory_headroom_check;
@@ -80,6 +83,19 @@ fn main() {
     let Some(payload) = Payload::parse(&raw) else {
         return;
     };
+
+    if payload.hook_event_name == "SessionStart" {
+        if let Some(context) = install_cpu_limit() {
+            let out = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": context,
+                }
+            });
+            println!("{out}");
+        }
+        return;
+    }
 
     if payload.hook_event_name == "Stop" {
         // Blocking hands the reason to Claude. The turn ends with another Stop,
