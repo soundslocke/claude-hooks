@@ -163,7 +163,8 @@ fn excepted(rule: &Rule, run: &[String]) -> bool {
             _ => word.clone(),
         })
         .collect();
-    rule.unless.iter().any(|unless| holds(&bare, unless))
+    let mut exceptions = rule.unless.iter();
+    exceptions.any(|unless| holds(run, unless) || holds(&bare, unless))
 }
 
 /// Whether `word` names `program`.
@@ -362,7 +363,7 @@ mod tests {
     fn an_exception_covers_only_the_command_that_holds_it() {
         const BROWSER: Rule = Rule {
             not: &[&["chrome"]],
-            unless: &[&["--headless"]],
+            unless: &[&["--headless"], &["--mode=print"]],
             instead: "No.",
             within: &[],
         };
@@ -376,6 +377,8 @@ mod tests {
         };
         assert!(!denied("timeout 40 chrome --headless --screenshot x.html"));
         assert!(!denied("bash -c 'chrome --headless=new x.html'"));
+        assert!(!denied("chrome --mode=print x.html"));
+        assert!(denied("chrome --mode=edit x.html"));
         assert!(denied("chrome x.html"));
         assert!(denied("chrome --headless=new a.html; chrome b.html"));
     }
