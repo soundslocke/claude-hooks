@@ -28,6 +28,23 @@ stop true '{"type":"subagent"}' # Claude leaves that one for a subagent
 stop false
 pkill -P "$(< loop)"
 kill "$(< loop)" "$(< sleep)"
+# A server whose worker has the same command line.
+export SERVER='(sleep 63; :) & echo $! > ready; wait'
+[ -p ready ] || mkfifo ready
+serve() {
+    bash -c 'bash -c "$SERVER" > /dev/null 2>&1 & echo $! > server'
+    read -r worker < ready
+}
+serve
+stop false
+kill "$(< server)" # Claude stops the server, but not its worker
+sleep 0.1
+stop true
+pkill -P "$worker"
+serve # the server is started again
+stop true
+kill "$(< server)"
+pkill -P "$worker"
 "#;
 
 #[test]
@@ -49,6 +66,9 @@ fn raises_a_process_until_a_turn_has_dealt_with_it() {
     let stops = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
         stops.split_whitespace().collect::<Vec<_>>(),
-        ["raised", "raised", "silent", "raised", "silent", "silent"]
+        [
+            "raised", "raised", "silent", "raised", "silent", "silent", // left on purpose
+            "raised", "raised", "silent", // a worker, then a restart
+        ]
     );
 }

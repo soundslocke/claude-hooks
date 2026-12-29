@@ -58,13 +58,23 @@ pub fn report(payload: &Payload) -> Option<String> {
         .partition(|&pid| raised.contains(&key(pid)));
     append(settled_path, left.iter().map(|&pid| key(pid)));
     // One that is started again each time it is stopped has a new pid, and
-    // would hold the turn open forever.
-    strays.retain(|&pid| !raised.contains(&command(pid)));
+    // would hold the turn open forever. One that already ran when its command
+    // was raised is no restart, but a worker that outlived its parent.
+    strays.retain(|&pid| {
+        let command = command(pid);
+        !raised.iter().any(|line| {
+            line.strip_prefix(&command)
+                .and_then(|raised_at| raised_at.trim_start().parse().ok())
+                .is_some_and(|raised_at| processes[&pid].started_after(raised_at))
+        })
+    });
     if strays.is_empty() || payload.agents_running {
         return None;
     }
 
-    let lines = strays.iter().flat_map(|&pid| [key(pid), command(pid)]);
+    let lines = strays
+        .iter()
+        .flat_map(|&pid| [key(pid), format!("{} {uptime}", command(pid))]);
     let recorded = append(turn_path, lines);
     // Unrecorded, they are raised again next turn, but not in one already held
     // open, which would never end.
@@ -140,9 +150,9 @@ fn started_by(pid: u32, session: u32) -> bool {
 
 /// Where to keep what was already raised: `detached` lists the processes Claude
 /// chose to leave, by pid and start time, and `turn-<session>` those raised in
-/// the current turn, along with their commands. The runtime directory is private
-/// to the user, unlike /tmp, and is emptied at logout. None on a system without
-/// one.
+/// the current turn, along with each one's command and the uptime it was raised
+/// at. The runtime directory is private to the user, unlike /tmp, and is emptied
+/// at logout. None on a system without one.
 fn runtime_file(name: &str) -> Option<PathBuf> {
     var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join(format!("claude-hooks-{name}")))
 }

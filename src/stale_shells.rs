@@ -201,6 +201,11 @@ impl Stat {
     pub fn running(&self, uptime: f64) -> u64 {
         (uptime - self.start_ticks as f64 / TICKS_PER_SECOND).max(0.0) as u64
     }
+
+    /// Whether the process started after the system's uptime was `uptime`.
+    pub fn started_after(&self, uptime: f64) -> bool {
+        self.start_ticks as f64 / TICKS_PER_SECOND > uptime
+    }
 }
 
 fn read_stat(pid: u32) -> Option<Stat> {
