@@ -33,8 +33,7 @@ use crate::stale_shells::{
 const WRAPPERS: &[&str] = &["/shell-snapshots/", "__CLAUDE_CC_COMMAND_TEXT"];
 
 pub fn report(payload: &Payload) -> Option<String> {
-    // Set once a Stop hook has held this turn open, so this never loops.
-    if payload.stop_hook_active || payload.agents_running {
+    if payload.agents_running {
         return None;
     }
     let session = find_session(parent_id())?;
@@ -54,14 +53,19 @@ pub fn report(payload: &Payload) -> Option<String> {
         return None;
     }
 
-    // Failing to record them only means they are raised again next turn.
-    if let Some(path) = raised_path {
+    let recorded = raised_path.is_some_and(|path| {
         let keys: String = strays.iter().map(|&pid| key(pid) + "\n").collect();
-        let _ = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .and_then(|mut file| file.write_all(keys.as_bytes()));
+            .and_then(|mut file| file.write_all(keys.as_bytes()))
+            .is_ok()
+    });
+    // Unrecorded, they are raised again next turn. Within a turn that a Stop
+    // hook already holds open, that would never end.
+    if payload.stop_hook_active && !recorded {
+        return None;
     }
 
     let mut found: Vec<(u32, u64, String)> = strays
