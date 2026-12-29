@@ -23,8 +23,8 @@ use std::fs::{read_to_string, OpenOptions};
 use std::io::Write;
 
 /// CPU seconds before a process is sent SIGXCPU, which ends it unless it
-/// chooses otherwise. Set well above routine work: a worker of a large parallel
-/// test suite needs an estimated 30 to 40.
+/// chooses otherwise, as every Go program does. Set well above routine work: a
+/// worker of a large parallel test suite needs an estimated 30 to 40.
 const LIMIT_SECONDS: u32 = 120;
 /// What a command that needs more is told to raise its limit to.
 pub const RAISED_SECONDS: u32 = 3600;
@@ -49,9 +49,10 @@ pub fn install() -> Option<String> {
     }
     Some(format!(
         "Every process a Bash command starts is stopped after {LIMIT_SECONDS} seconds of CPU \
-         time, detached ones included. Threads add up, and time spent idle does not count. It \
-         shows as \"CPU time limit exceeded\", exit 152 or signal 24, and the shell prints a \
-         [cpu-limit] note. That is this limit, not a crash or a lack of memory. A command that \
+         time, detached ones included. Threads add up, and time spent idle does not count. A Go \
+         program ignores this and runs on to {CEILING_SECONDS} seconds. A stop shows as \"CPU \
+         time limit exceeded\", exit 152 or signal 24, and the shell prints a [cpu-limit] note. \
+         That is this limit, not a crash or a lack of memory. A command that \
          sets its own EXIT trap or ends in `exec` prints no note, so a process stopped inside its \
          pipe passes for a success. If the work was meant to be heavy, such as a dev server, a \
          large build or a full test suite in one process, rerun it as \
