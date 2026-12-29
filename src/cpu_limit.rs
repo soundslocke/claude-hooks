@@ -27,7 +27,7 @@ use std::io::Write;
 /// test suite needs an estimated 30 to 40.
 const LIMIT_SECONDS: u32 = 120;
 /// What a command that needs more is told to raise its limit to.
-const RAISED_SECONDS: u32 = 3600;
+pub const RAISED_SECONDS: u32 = 3600;
 /// CPU seconds before the kernel kills a process outright. Above the raised
 /// limit, since a process that reaches both at once is only reported as
 /// `Killed`, which reads as running out of memory.
