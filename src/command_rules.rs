@@ -27,7 +27,7 @@ use regex::Regex;
 use crate::payload::Payload;
 use crate::remote_access::{data_starts, program_index, INERT};
 use crate::script::{plain_text, scripts, PlainText};
-use crate::shell::{basename, is_assignment, unquote, Command};
+use crate::shell::{basename, is_assignment, unquote, Command, Word};
 
 pub(crate) struct Rule {
     /// Commands to deny, each as words: the program, then the words its
@@ -45,9 +45,10 @@ include!(concat!(env!("OUT_DIR"), "/command_rules.rs"));
 /// The words of one command that could run, and where it could run.
 struct Run {
     words: Vec<String>,
-    /// Whether the parser could follow it. Otherwise its words may come from a
-    /// comment or a quoted mention.
-    parsed: bool,
+    /// The words that may make an exception: all of the command's, its data
+    /// included. None when the parser could not follow it, since they may come
+    /// from a comment or a quoted mention.
+    excepting: Vec<String>,
     dirs: Vec<PathBuf>,
 }
 
@@ -98,7 +99,7 @@ fn runs(text: &str, cwd: &str) -> Vec<Run> {
             let known = dir.is_absolute();
             found.push(Run {
                 words: live_words(command, data[i]),
-                parsed: true,
+                excepting: texts(&command.words),
                 dirs: vec![if known { dir.clone() } else { cwd.into() }],
             });
         }
@@ -115,7 +116,7 @@ fn unread_runs(text: PlainText) -> Vec<Run> {
         .into_iter()
         .map(|words| Run {
             words,
-            parsed: false,
+            excepting: Vec::new(),
             dirs: dirs.clone(),
         })
         .collect()
@@ -132,7 +133,12 @@ fn live_words(command: &Command, data: Option<usize>) -> Vec<String> {
         (Some(start), _) => start,
         _ => words.len(),
     };
-    words[..end]
+    texts(&words[..end])
+}
+
+/// The text of each word but redirect targets.
+fn texts(words: &[Word]) -> Vec<String> {
+    words
         .iter()
         .filter(|w| !w.redirect)
         .map(|w| w.text.clone())
@@ -162,7 +168,7 @@ fn holds(run: &[String], not: &[&str]) -> bool {
 /// a value attached, as `--headless` is in `--headless=new`.
 fn excepted(rule: &Rule, run: &Run) -> bool {
     let bare: Vec<String> = run
-        .words
+        .excepting
         .iter()
         .map(|word| match word.split_once('=') {
             Some((flag, _)) if flag.starts_with('-') => flag.to_string(),
@@ -170,7 +176,7 @@ fn excepted(rule: &Rule, run: &Run) -> bool {
         })
         .collect();
     let mut exceptions = rule.unless.iter();
-    run.parsed && exceptions.any(|unless| holds(&run.words, unless) || holds(&bare, unless))
+    exceptions.any(|unless| holds(&run.excepting, unless) || holds(&bare, unless))
 }
 
 /// Whether `word` names `program`.
@@ -368,7 +374,7 @@ mod tests {
     #[test]
     fn an_exception_covers_only_the_command_that_holds_it() {
         const BROWSER: Rule = Rule {
-            not: &[&["chrome"]],
+            not: &[&["chrome"], &["tail"]],
             unless: &[&["--headless"], &["--mode=print"]],
             instead: "No.",
             within: &[],
@@ -384,6 +390,8 @@ mod tests {
         assert!(!denied("timeout 40 chrome --headless --screenshot x.html"));
         assert!(!denied("bash -c 'chrome --headless=new x.html'"));
         assert!(!denied("chrome --mode=print x.html"));
+        // A reader's arguments are data, yet they can make an exception.
+        assert!(!denied("tail --headless x.html"));
         assert!(denied("chrome --mode=edit x.html"));
         assert!(denied("chrome x.html"));
         assert!(denied("chrome --headless=new a.html; chrome b.html"));
