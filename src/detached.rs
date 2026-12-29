@@ -24,8 +24,12 @@ use std::path::PathBuf;
 
 use crate::payload::Payload;
 use crate::stale_shells::{
-    descends_from, find_session, list, read_command, read_processes, read_uptime, Stat,
+    descends_from, find_session, list, read_command, read_processes, read_uptime, task, Stat,
 };
+
+/// What the two forms of the harness's wrapper around a command contain. It
+/// passes a long command through the environment.
+const WRAPPERS: &[&str] = &["/shell-snapshots/", "__CLAUDE_CC_COMMAND_TEXT"];
 
 pub fn report(payload: &Payload) -> Option<String> {
     // Set once a Stop hook has held this turn open, so this never loops.
@@ -61,7 +65,7 @@ pub fn report(payload: &Payload) -> Option<String> {
 
     let mut found: Vec<(u32, u64, String)> = strays
         .iter()
-        .map(|&pid| (pid, processes[&pid].running(uptime), read_command(pid)))
+        .map(|&pid| (pid, processes[&pid].running(uptime), name(pid, &processes)))
         .collect();
     // A headless run returns only the last message, which would otherwise be
     // about these processes and not the answer that was asked for.
@@ -80,6 +84,18 @@ pub fn report(payload: &Payload) -> Option<String> {
          still running and how to stop it.{repeat}",
         list(&mut found)
     ))
+}
+
+/// The command line of `pid`. A group or loop sent to the background runs in a
+/// subshell, whose own names only the harness's wrapper, so that one goes by
+/// what it is running.
+fn name(pid: u32, processes: &HashMap<u32, Stat>) -> String {
+    let command = read_command(pid);
+    if WRAPPERS.iter().any(|wrapper| command.contains(wrapper)) {
+        task(pid, command, processes)
+    } else {
+        command
+    }
 }
 
 /// Processes `owned` by the session but outside its tree. A child of one is

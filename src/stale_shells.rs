@@ -98,7 +98,7 @@ pub fn list(found: &mut [(u32, u64, String)]) -> String {
 /// What the shell `pid` is running: the command line of its first child, or
 /// its own, `command`, when it has none. Its own names only the harness's
 /// wrapper, and so does that of a subshell it forked, which is looked past.
-fn task(mut pid: u32, command: String, processes: &HashMap<u32, Stat>) -> String {
+pub fn task(mut pid: u32, command: String, processes: &HashMap<u32, Stat>) -> String {
     // Bounded, in case a pid is reused into a cycle mid-walk.
     for _ in 0..64 {
         let children = processes.iter().filter(|(_, stat)| stat.ppid == pid);
