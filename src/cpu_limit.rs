@@ -55,7 +55,9 @@ pub fn install() -> Option<String> {
          ends in `exec` prints no note, so a process stopped inside its pipe passes for a \
          success. If the work was meant to be heavy, such as a dev server, a large build or a \
          full test suite in one process, rerun it as `ulimit -St {RAISED_SECONDS}; <command>`. If \
-         not, it is a runaway loop: find its cause before running it again."
+         not, it is a runaway loop: find its cause before running it again. The same setup turns \
+         off core dumps and crash reports. To debug a crash, start the command with \
+         `ulimit -Sc unlimited;`."
     ))
 }
 
