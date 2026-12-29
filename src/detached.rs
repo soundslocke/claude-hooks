@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env::{var, var_os};
-use std::fs::{read, read_to_string, OpenOptions};
+use std::fs::{read, read_to_string, remove_file, OpenOptions};
 use std::io::Write;
 use std::os::unix::process::parent_id;
 use std::path::PathBuf;
@@ -33,42 +33,34 @@ use crate::stale_shells::{
 const WRAPPERS: &[&str] = &["/shell-snapshots/", "__CLAUDE_CC_COMMAND_TEXT"];
 
 pub fn report(payload: &Payload) -> Option<String> {
+    let session = find_session(parent_id())?;
+    let raised_path = runtime_file("detached");
+    let turn_path = runtime_file(&format!("turn-{session}"));
+    if !payload.stop_hook_active {
+        // The first Stop of a turn.
+        let _ = turn_path.as_ref().map(remove_file);
+    }
     if payload.agents_running {
         return None;
     }
-    let session = find_session(parent_id())?;
     let uptime = read_uptime()?;
     let processes = read_processes()?;
 
     // A pid may be reused, but not with the same start time.
     let key = |pid: u32| format!("{pid} {}", processes[&pid].start_ticks);
-    let command = |pid: u32| format!("{session} {:?}", name(pid, &processes));
-    let raised_path = raised_path();
-    let raised = raised_path
-        .as_ref()
-        .and_then(|path| read_to_string(path).ok())
-        .unwrap_or_default();
+    let command = |pid: u32| format!("{:?}", name(pid, &processes));
+    let raised = read_lines(raised_path.as_ref());
+    // One that is started again each time it is stopped has a new pid, and
+    // would hold the turn open forever.
+    let raised_this_turn = read_lines(turn_path.as_ref());
     let mut strays = strays(&processes, session, |pid| started_by(pid, session));
-    // Within a turn that a Stop hook already holds open, one that is started
-    // again each time it is stopped would hold it forever.
-    strays.retain(|&pid| {
-        let raised = |entry: String| raised.lines().any(|line| line == entry);
-        !raised(key(pid)) && !(payload.stop_hook_active && raised(command(pid)))
-    });
+    strays.retain(|&pid| !raised.contains(&key(pid)) && !raised_this_turn.contains(&command(pid)));
     if strays.is_empty() {
         return None;
     }
 
-    let recorded = raised_path.is_some_and(|path| {
-        let entries = strays.iter().flat_map(|&pid| [key(pid), command(pid)]);
-        let lines: String = entries.map(|entry| entry + "\n").collect();
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut file| file.write_all(lines.as_bytes()))
-            .is_ok()
-    });
+    let recorded = append(raised_path, strays.iter().map(|&pid| key(pid)))
+        && append(turn_path, strays.iter().map(|&pid| command(pid)));
     // Unrecorded, they are raised again next turn, but not in one already held
     // open, which would never end.
     if payload.stop_hook_active && !recorded {
@@ -140,11 +132,31 @@ fn started_by(pid: u32, session: u32) -> bool {
     })
 }
 
-/// The processes already raised, by pid and start time, and the commands each
-/// session was told of. The runtime directory is private to the user, unlike
-/// /tmp, and is emptied at logout. None on a system without one.
-fn raised_path() -> Option<PathBuf> {
-    var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("claude-hooks-detached"))
+/// Where to keep what was already raised: `detached` lists processes by pid and
+/// start time, and `turn-<session>` the commands raised in the current turn.
+/// The runtime directory is private to the user, unlike /tmp, and is emptied at
+/// logout. None on a system without one.
+fn runtime_file(name: &str) -> Option<PathBuf> {
+    var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join(format!("claude-hooks-{name}")))
+}
+
+fn read_lines(path: Option<&PathBuf>) -> HashSet<String> {
+    path.and_then(|path| read_to_string(path).ok())
+        .map(|text| text.lines().map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Adds `lines` to the file. False when they could not be written.
+fn append(path: Option<PathBuf>, lines: impl Iterator<Item = String>) -> bool {
+    let text: String = lines.map(|line| line + "\n").collect();
+    path.is_some_and(|path| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .is_ok()
+    })
 }
 
 #[cfg(test)]
