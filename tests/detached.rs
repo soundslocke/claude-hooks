@@ -1,12 +1,11 @@
 //! Runs the built hook through the Stops of several turns.
 
-use std::fs::{copy, create_dir_all, remove_file};
+use std::fs::{create_dir_all, remove_file};
 use std::path::Path;
 use std::process::Command;
 
-/// The hook takes its nearest ancestor named `claude` as the session, so this
-/// runs as a copy of bash with that name. It must not call the hook from a
-/// subshell, which would be named `claude` too.
+/// Stands in for the session, whose pid Claude Code gives to its commands and
+/// hooks.
 const SESSION: &str = r#"
 export CLAUDE_PID=$$
 # The marker makes this pass for the harness's wrapper, so the loop goes by the
@@ -52,10 +51,8 @@ fn raises_a_process_until_a_turn_has_dealt_with_it() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("detached");
     create_dir_all(&dir).unwrap();
     let _ = remove_file(dir.join("claude-hooks-detached"));
-    let claude = dir.join("claude");
-    copy("/bin/bash", &claude).unwrap();
 
-    let output = Command::new(claude)
+    let output = Command::new("bash")
         .args(["-c", SESSION])
         .current_dir(&dir)
         .env("HOOK", env!("CARGO_BIN_EXE_claude-hooks"))

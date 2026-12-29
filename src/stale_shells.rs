@@ -12,8 +12,8 @@
 //! /proc directly, so on a system without it the report is silently empty.
 
 use std::collections::HashMap;
+use std::env::var;
 use std::fs::{read, read_dir, read_to_string};
-use std::os::unix::process::parent_id;
 
 use crate::shell::basename;
 
@@ -37,7 +37,7 @@ const TICKS_PER_SECOND: f64 = 100.0;
 const MAX_COMMAND_CHARS: usize = 160;
 
 pub fn report() -> Option<String> {
-    let session = find_session(parent_id())?;
+    let session = find_session()?;
     let uptime = read_uptime()?;
 
     let processes = read_processes()?;
@@ -146,16 +146,10 @@ fn is_search(comm: &str, command: &str) -> bool {
         || (comm == "git" && words.any(|w| w == "grep"))
 }
 
-/// The nearest ancestor named `claude`, which is the session that ran this hook.
-pub fn find_session(mut pid: u32) -> Option<u32> {
-    while pid > 1 {
-        let comm = read_to_string(format!("/proc/{pid}/comm")).ok()?;
-        if comm.trim_end() == "claude" {
-            return Some(pid);
-        }
-        pid = read_stat(pid)?.ppid;
-    }
-    None
+/// The session that ran this hook. Its process may not be named `claude`: one
+/// started by its full path is named after its version.
+pub fn find_session() -> Option<u32> {
+    var("CLAUDE_PID").ok()?.parse().ok()
 }
 
 /// Every process running now, by pid.

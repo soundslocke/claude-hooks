@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::env::{var, var_os};
 use std::fs::{read, read_to_string, remove_file, OpenOptions};
 use std::io::Write;
-use std::os::unix::process::parent_id;
 use std::path::PathBuf;
 
 use crate::payload::Payload;
@@ -34,7 +33,7 @@ use crate::stale_shells::{
 const WRAPPERS: &[&str] = &["/shell-snapshots/", "__CLAUDE_CC_COMMAND_TEXT"];
 
 pub fn report(payload: &Payload) -> Option<String> {
-    let session = find_session(parent_id())?;
+    let session = find_session()?;
     let settled_path = runtime_file("detached");
     let turn_path = runtime_file(&format!("turn-{session}"));
     if !payload.stop_hook_active {
