@@ -92,8 +92,9 @@ pub fn report(payload: &Payload) -> Option<String> {
          Stop every one, its children included, with three exceptions. Leave one that the user \
          started with `!` or asked you to keep running, and tell them how to stop it. Leave one \
          that a background task of yours still needs, and stop it when that task ends. You may not \
-         be reminded of it. Leave a daemon that a tool started on its own for every program to \
-         share, such as gpg-agent.{repeat}",
+         be reminded of it. Leave what a tool started on its own: a daemon for every program to \
+         share, such as gpg-agent, or a cleanup that ends by itself, such as `git maintenance`.\
+         {repeat}",
         list(&mut found)
     ))
 }
