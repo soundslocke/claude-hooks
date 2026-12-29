@@ -8,7 +8,8 @@
 //!
 //! Such a process still carries `CLAUDE_PID`, which Claude Code sets for the
 //! commands it runs and not for its MCP servers. One that carries this
-//! session's and is outside its tree is a stray.
+//! session's and is outside its tree is a stray. Hooks get it too, but only
+//! they get `CLAUDE_PROJECT_DIR`, so what a plugin's hook started is left out.
 //!
 //! This holds the turn open so Claude deals with each stray, once: a process
 //! left running on purpose is not raised again. It waits while a subagent is
@@ -112,14 +113,17 @@ fn strays(processes: &HashMap<u32, Stat>, session: u32, owned: impl Fn(u32) -> b
         .collect()
 }
 
-/// Whether a process was started by a command `session` ran. Another user's
-/// environment is unreadable, and is never the session's.
+/// Whether a process was started by a command `session` ran, and not by one of
+/// its hooks. Another user's environment is unreadable, and is never the
+/// session's.
 fn started_by(pid: u32, session: u32) -> bool {
     let marker = format!("CLAUDE_PID={session}");
     read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
-        environ
-            .split(|&byte| byte == 0)
+        let mut variables = environ.split(|&byte| byte == 0);
+        variables
+            .clone()
             .any(|variable| variable == marker.as_bytes())
+            && !variables.any(|variable| variable.starts_with(b"CLAUDE_PROJECT_DIR="))
     })
 }
 
