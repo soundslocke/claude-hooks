@@ -35,9 +35,10 @@ const EXEMPT: &[&str] = &[
 const MOVES: &[&str] = &["rename from ", "copy from "];
 const LINKS: &[&str] = &[" 120000", " 160000"];
 
-/// How many ways to undo a change are followed. There is more than one only where
-/// lines repeat.
-const TRIES: usize = 8;
+/// How many ways to undo a change are tried, and how many that fit are followed.
+/// There is more than one only where lines repeat.
+const TRIES: usize = 64;
+const TEXTS: usize = 8;
 
 /// The lines of one hunk before and after it is applied.
 #[derive(Default)]
@@ -128,7 +129,7 @@ impl Change {
             .entry(self.path.clone())
             .or_insert_with(|| vec![decode(&read(root.join(&self.path)).unwrap_or_default())]);
         let mut undone: Vec<String> = texts.iter().flat_map(|t| self.originals(t)).collect();
-        undone.truncate(TRIES);
+        undone.truncate(TEXTS);
         let applied = !undone.is_empty();
         if applied {
             *texts = undone;
@@ -148,25 +149,39 @@ impl Change {
         let ended = text.is_empty() || text.ends_with('\n');
         let lines: Vec<String> = text.split_terminator(end).map(str::to_string).collect();
 
-        // The lines each hunk may have left, those closest to its place first.
-        // `git apply` never changes a line twice, so no two hunks share one.
-        let mut tries: Vec<Vec<Range<usize>>> = vec![Vec::new()];
+        // The lines each hunk may have left. `git apply` never changes a line twice,
+        // so no two hunks share one. Lines added or removed above the hunks move them
+        // all alike, so the tries that put them most evenly off their places are kept.
+        let mut tries: Vec<(usize, Vec<Range<usize>>)> = vec![(0, Vec::new())];
+        let mut previous = 0;
         for hunk in &self.hunks {
             let spots = hunk.spots(&hunk.after, &lines);
             let mut longer = Vec::new();
-            for taken in &tries {
+            for (uneven, taken) in &tries {
                 for spot in &spots {
                     let apart = |t: &Range<usize>| spot.end <= t.start || t.end <= spot.start;
-                    if longer.len() < TRIES && taken.iter().all(apart) {
-                        longer.push([taken, from_ref(spot)].concat());
+                    if taken.iter().all(apart) {
+                        let more = taken.last().map_or(0, |last| {
+                            (last.start + hunk.place).abs_diff(spot.start + previous)
+                        });
+                        longer.push((uneven + more, taken, spot));
                     }
                 }
             }
-            tries = longer;
+            longer.sort_by_key(|(uneven, ..)| *uneven);
+            tries = longer
+                .into_iter()
+                .take(TRIES)
+                .map(|(uneven, taken, spot)| (uneven, [taken, from_ref(spot)].concat()))
+                .collect();
+            previous = hunk.place;
         }
 
         let mut originals: Vec<String> = Vec::new();
-        for spots in tries {
+        for (_, spots) in tries {
+            if originals.len() == TEXTS {
+                break;
+            }
             let mut found: Vec<(Range<usize>, &Hunk)> =
                 spots.into_iter().zip(&self.hunks).collect();
             found.sort_by_key(|(spot, _)| Reverse(spot.start));

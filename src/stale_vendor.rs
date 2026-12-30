@@ -773,6 +773,14 @@ mod tests {
         project.patched(&[patch], "a\ns\nz\n1\na\ns\nz\nn\ny\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
 
+        // Applied below eight blocks that each look like the second change's result.
+        let patch = "@@ -5,3 +5,3 @@\n rb\n-}\n+ra\n {\n\
+                     @@ -10,3 +10,3 @@\n {\n-rb\n+ra\n }\n";
+        let alike = "{\nra\n}\n";
+        let source = format!("{}{{\nrb\nra\n{{\nrb\n}}\n{alike}", alike.repeat(8));
+        project.patched(&[patch], &source);
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
         // Applied two lines above its place, where what it adds ends in the lines
         // that it goes between.
         let patch = "@@ -4,2 +4,4 @@\n end\n+b\n+end\n c\n";
