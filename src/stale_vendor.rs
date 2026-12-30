@@ -30,6 +30,8 @@ const SHOWN: usize = 5;
 
 /// Composer subcommands that bring vendor/ in line with the lock.
 const INSTALLS: &[&str] = &["install", "i", "update", "u"];
+/// The plugin that applies the project's patches.
+const PATCHER: &str = "cweagans/composer-patches";
 /// Short names of composer-patches' `patches-relock` and `patches-repatch`.
 const PATCH_ALIASES: &[&str] = &["prl", "prp"];
 
@@ -100,13 +102,17 @@ pub fn check(payload: &Payload) -> Option<String> {
             if in_sync.contains(&project) {
                 continue;
             }
-            let Some(drifted) = drift(&project) else {
+            let Some((drifted, patches)) = drift(&project) else {
                 continue;
             };
             // An install patches the packages it changes, so only the others
             // can be left without a patch.
             let names: Vec<String> = drifted.iter().map(|d| d.package.clone()).collect();
-            let missing = unpatched(&project, &names);
+            let missing = if patches {
+                unpatched(&project, &names)
+            } else {
+                Vec::new()
+            };
             let drifted = if installs { Vec::new() } else { drifted };
             if !drifted.is_empty() || !missing.is_empty() {
                 return Some(denial(&project, missing, drifted));
@@ -209,15 +215,18 @@ impl Drift {
     }
 }
 
-/// How vendor/ differs from the lock, or None when the lock cannot be read or
-/// installed.json is not valid.
-fn drift(project: &Path) -> Option<Vec<Drift>> {
+/// How vendor/ differs from the lock, and whether composer-patches is meant to be
+/// in it. Removing the plugin leaves patches.lock.json behind. None when the lock
+/// cannot be read or installed.json is not valid.
+fn drift(project: &Path) -> Option<(Vec<Drift>, bool)> {
     let lock: Value = from_slice(&read(project.join("composer.lock")).ok()?).ok()?;
     let Ok(bytes) = read(project.join("vendor/composer/installed.json")) else {
-        return Some(vec![Drift {
+        // An install then installs every package, and patches it.
+        let missing = Drift {
             package: String::new(),
             text: "vendor/ is not installed".to_string(),
-        }]);
+        };
+        return Some((vec![missing], false));
     };
     let installed: Value = from_slice(&bytes).ok()?;
     let with_dev = installed
@@ -274,7 +283,7 @@ fn drift(project: &Path) -> Option<Vec<Drift>> {
         drifted.push(Drift::new(name, &how));
     }
 
-    Some(drifted)
+    Some((drifted, locked.contains(&PATCHER)))
 }
 
 /// Whether an installed package's directory is there. `patches-repatch` deletes
@@ -350,7 +359,7 @@ mod tests {
             let packages = format!(
                 "{}, {}",
                 package("acme/widgets", "v2.0.0", "aaa"),
-                package("cweagans/composer-patches", "2.0.0", "bbb")
+                package(PATCHER, "2.0.0", "bbb")
             );
             self.lock(&packages, "");
             self.installed(&packages, true);
@@ -508,6 +517,11 @@ mod tests {
         project.lock(&widgets, "");
         project.installed(&widgets, true);
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // It is a dev package, which this install left out.
+        project.lock(&widgets, &package(PATCHER, "2.0.0", "bbb"));
+        project.installed(&widgets, false);
+        assert!(bash_in(&project.app(), "php artisan migrate").is_none());
 
         // Without installed.json an install reinstalls every package.
         project.patched(&[patch], "top\na\nloop\nz\n");
