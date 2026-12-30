@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{from_slice, Value};
 
 use crate::payload::Payload;
-use crate::script::{launch, locate, plain, scripts, Launch};
+use crate::script::{launch, locate, plain, scripts, takes_next, Launch};
 use crate::shell::{basename, unversioned, Command};
 use crate::vendor_patches::unpatched;
 
@@ -164,11 +164,12 @@ fn composer_args<'a>(run: &Launch<'a>) -> Option<&'a [&'a str]> {
 
 /// The directory that Composer, run in `dir` with `args`, works in.
 fn working_dir(args: &[&str], dir: &Path) -> PathBuf {
-    let named = args.iter().enumerate().find_map(|(i, arg)| match *arg {
-        "-d" | "--working-dir" => args.get(i + 1).copied(),
-        _ => arg
-            .strip_prefix("--working-dir=")
-            .or_else(|| arg.strip_prefix("-d")),
+    let named = args.iter().enumerate().find_map(|(i, arg)| {
+        if takes_next(arg, &["-d", "--working-dir"]) {
+            return args.get(i + 1).copied();
+        }
+        arg.strip_prefix("--working-dir=")
+            .or_else(|| arg.strip_prefix("-d"))
     });
     named.map_or_else(|| dir.to_path_buf(), |path| locate(path, dir))
 }
@@ -468,7 +469,7 @@ mod tests {
             "composer install && php artisan test",
             "composer install --no-plugins && php artisan test",
             "composer install -d \"$PWD\" && php artisan test",
-            "cd .. && composer install -d app && cd app && php artisan test",
+            "cd .. && composer install -nd app && cd app && php artisan test",
             "cd .. && composer --working-dir=app install && php app/artisan test",
             "composer show phpunit/phpunit",
             "rg -n phpunit composer.json",
