@@ -633,11 +633,22 @@ mod tests {
             assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
         }
 
-        // The block nearer to the second change overlaps the first, so
-        // `git apply` passes it over.
-        let patch = "@@ -2,3 +2,3 @@\n a\n-x\n+s\n y\n@@ -9,4 +9,4 @@\n y\n b\n-c\n+d\n z\n";
-        project.patched(&[patch], "1\n2\n3\n4\nt\na\ns\ny\nb\nc\nz\nq\ny\nb\nd\nz\n");
-        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+        // `git apply` never changes a line twice. The block nearer to the second
+        // change overlaps the first, so it is passed over, whether it holds the
+        // lines to replace or, from the start, those that replace them.
+        let patch = |line: usize| {
+            format!(
+                "@@ -2,3 +2,3 @@\n a\n-x\n+s\n y\n\
+                 @@ -{line},4 +{line},4 @@\n y\n b\n-c\n+d\n z\n"
+            )
+        };
+        for (line, source) in [
+            (9, "1\n2\n3\n4\nt\na\ns\ny\nb\nc\nz\nq\ny\nb\nd\nz\n"),
+            (5, "t\na\ns\ny\nb\nd\nz\nq\ny\nb\nd\nz\n"),
+        ] {
+            project.patched(&[&patch(line)], source);
+            assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+        }
     }
 
     #[test]

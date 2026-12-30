@@ -107,9 +107,13 @@ impl Change {
             let text = String::from_utf8_lossy(&bytes);
             text.lines().map(str::to_string).collect()
         });
-        let mut undone = lines.clone();
-        for hunk in self.hunks.iter().rev() {
-            let Some(at) = hunk.closest(&hunk.after, &undone) else {
+        // `git apply` never changes a line twice, so no two hunks share one. In
+        // the copy they are looked up in, a line that is taken becomes one that
+        // no hunk can hold.
+        let mut open = lines.clone();
+        let mut found = Vec::new();
+        for hunk in &self.hunks {
+            let Some(at) = hunk.closest(&hunk.after, &open) else {
                 return false;
             };
             // If the lines it replaces still stand in its place, a match
@@ -117,6 +121,12 @@ impl Change {
             if at != hunk.place && hunk.fits(&hunk.before, lines, hunk.place) {
                 return false;
             }
+            open[at..at + hunk.after.len()].fill("\n".to_string());
+            found.push((at, hunk));
+        }
+        found.sort_by_key(|&(at, _)| Reverse(at));
+        let mut undone = lines.clone();
+        for (at, hunk) in found {
             undone.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
         }
         // So it is if `git apply` would have changed other lines than these. The
@@ -132,8 +142,7 @@ impl Change {
     /// `lines` with the change made where `git apply` would make it, or None if
     /// it does not fit.
     fn redo(&self, mut lines: Vec<String>) -> Option<Vec<String>> {
-        // `git apply` never changes a line twice, so in the copy it is matched
-        // against, a changed line becomes one that no hunk can hold.
+        // Changed lines are taken here, as in `undo`.
         let mut open = lines.clone();
         for hunk in &self.hunks {
             let at = hunk.closest(&hunk.before, &open)?;
