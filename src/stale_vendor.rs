@@ -77,7 +77,6 @@ pub fn check(payload: &Payload) -> Option<String> {
         return None;
     }
 
-    let mut in_sync: Vec<PathBuf> = Vec::new();
     // Set once the line installs or updates, to whether that covers dev packages.
     let mut installs: Option<bool> = None;
     let scripts = scripts(command, &payload.cwd).ok()?;
@@ -105,9 +104,6 @@ pub fn check(payload: &Payload) -> Option<String> {
             if repatches {
                 return Some(DENY_CHAINED.to_string());
             }
-            if in_sync.contains(&project) {
-                continue;
-            }
             let Some((drifted, patches)) = drift(&project, installs) else {
                 continue;
             };
@@ -129,7 +125,6 @@ pub fn check(payload: &Payload) -> Option<String> {
             if !drifted.is_empty() || !missing.is_empty() {
                 return Some(denial(&project, missing, drifted));
             }
-            in_sync.push(project);
         }
     }
     None
@@ -552,7 +547,9 @@ mod tests {
         assert!(bash_in(&project.app(), "php artisan migrate").is_none());
         // This install adds it, but skips the package it should patch.
         let install = "composer install && vendor/bin/pest";
-        assert!(bash_in(&project.app(), install).is_some());
+        for command in [install, &format!("php artisan migrate && {install}")] {
+            assert!(bash_in(&project.app(), command).is_some(), "{command}");
+        }
         let without = "composer install --no-dev && php artisan migrate";
         assert!(bash_in(&project.app(), without).is_none());
 
