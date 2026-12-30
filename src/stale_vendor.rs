@@ -76,6 +76,9 @@ pub fn check(payload: &Payload) -> Option<String> {
 
     let mut in_sync: Vec<PathBuf> = Vec::new();
     let mut installs = false;
+    // What the line removes, and the packages it names to `composer reinstall`.
+    let mut removed: Vec<PathBuf> = Vec::new();
+    let mut reinstalled: Vec<String> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     // Looked for first, since a `bash -c` string comes after the line it is in.
     let repatches = scripts
@@ -90,6 +93,11 @@ pub fn check(payload: &Payload) -> Option<String> {
             };
             if run.name == "composer" {
                 installs |= run.args.iter().any(|a| INSTALLS.contains(a));
+                let named = run.args.iter().skip_while(|a| **a != "reinstall");
+                reinstalled.extend(named.map(|a| a.to_string()));
+            }
+            if run.name == "rm" {
+                removed.extend(run.args.iter().map(|a| locate(a, dir)));
             }
             // From the program as written, which holds its directory.
             let run = &words[words.len() - run.args.len() - 1..];
@@ -105,11 +113,16 @@ pub fn check(payload: &Payload) -> Option<String> {
             let Some((drifted, patches)) = drift(&project) else {
                 continue;
             };
-            // An install patches the packages it changes, so only the others
-            // can be left without a patch.
-            let names: Vec<String> = drifted.iter().map(|d| d.package.clone()).collect();
+            // An install patches the packages it changes or finds gone, so only
+            // the others can be left without a patch.
+            let vendor = project.join("vendor");
+            let patched_by_line = |package: &str| {
+                drifted.iter().any(|d| d.package == package)
+                    || reinstalled.iter().any(|name| name == package)
+                    || (installs && removed.iter().any(|r| vendor.join(package).starts_with(r)))
+            };
             let missing = if patches {
-                unpatched(&project, &names)
+                unpatched(&project, patched_by_line)
             } else {
                 Vec::new()
             };
@@ -501,6 +514,18 @@ mod tests {
 
         project.patched(&[patch], "top\na\nstop\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // These reinstall the package, which patches it.
+        project.patched(&[patch], "top\na\nloop\nz\n");
+        for command in [
+            "rm -rf vendor && composer install && vendor/bin/pest",
+            "rm -rf vendor/acme/widgets && composer install && vendor/bin/pest",
+            "composer reinstall acme/widgets && vendor/bin/pest",
+        ] {
+            assert!(bash_in(&project.app(), command).is_none(), "{command}");
+        }
+        let other = "rm -rf vendor/acme/other && composer install && vendor/bin/pest";
+        assert!(bash_in(&project.app(), other).is_some());
 
         // The patch was edited after it was applied.
         project.patched(&[patch], "top\na\nhalt\nz\n");
