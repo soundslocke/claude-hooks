@@ -95,7 +95,14 @@ pub fn check(payload: &Payload) -> Option<String> {
             if let Some(args) = composer_args(&run) {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
                     let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
-                    installs.push((working_dir(args, dir), !no_dev));
+                    let dir = working_dir(args, dir);
+                    // Without plugins, composer-patches does not patch what the
+                    // install adds. The run has to wait for one that does.
+                    let bare = args.contains(&"--no-plugins")
+                        && project_of(&dir).is_some_and(|p| p.join("patches.lock.json").is_file());
+                    if !bare {
+                        installs.push((dir, !no_dev));
+                    }
                 }
             }
             // From the program as written, which holds its directory.
@@ -457,6 +464,7 @@ mod tests {
             "git diff composer.lock",
             "cat test.php",
             "composer install && php artisan test",
+            "composer install --no-plugins && php artisan test",
             "composer install -d \"$PWD\" && php artisan test",
             "cd .. && composer install -d app && cd app && php artisan test",
             "cd .. && composer --working-dir=app install && php app/artisan test",
@@ -572,6 +580,8 @@ mod tests {
         project.patched(&[patch], "top\na\nloop\nz\n");
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
         assert!(bash_in(&project.app(), install).is_none());
+        let bare = "composer install --no-plugins && vendor/bin/pest";
+        assert!(bash_in(&project.app(), bare).is_some());
 
         // An installer plugin put the package outside vendor/, and its author
         // spells it with a capital.
