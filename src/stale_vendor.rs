@@ -566,6 +566,11 @@ mod tests {
         project.patched(&[patch], "a\nstop\nz\na\nloop\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
 
+        // Its place is a line off, so `git apply` would change the first block.
+        let patch = "@@ -2,3 +2,3 @@\n a\n-loop\n+stop\n z\n";
+        project.patched(&[patch], "a\nloop\nz\na\nstop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+
         // Applied two lines above its place. What it deleted drew the twin
         // block below it nearer.
         let patch = "@@ -5,5 +5,2 @@\n a\n-x\n-y\n-loop\n z\n";

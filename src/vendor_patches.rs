@@ -12,6 +12,7 @@
 //! a symlink or has a quoted file name, and one with a patch tool of its own, which
 //! may apply it loosely. Such a patch is not checked, nor are those before it.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::read;
 use std::path::{Path, PathBuf};
@@ -29,8 +30,8 @@ const SYMLINK: &str = " 120000";
 struct Hunk {
     before: Vec<String>,
     after: Vec<String>,
-    /// The line it is at once applied, counted from 1.
-    line: usize,
+    /// The index of the line it is at once applied.
+    place: usize,
     /// Whether no unchanged line follows its last change.
     at_end: bool,
 }
@@ -98,22 +99,30 @@ impl Change {
             text.lines().map(str::to_string).collect()
         });
         self.hunks.iter().rev().all(|hunk| {
-            let place = hunk.line.saturating_sub(1);
-            // The closest match, as `git apply` picks. If the lines it replaces
-            // still stand in its place, a match elsewhere is only a copy.
-            let found = (0..=lines.len())
-                .filter(|&at| hunk.fits(&hunk.after, lines, at))
-                .min_by_key(|at| at.abs_diff(place))
-                .filter(|&at| at == place || !hunk.fits(&hunk.before, lines, place));
-            if let Some(at) = found {
-                lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
+            let Some(at) = hunk.closest(&hunk.after, lines) else {
+                return false;
+            };
+            // If the lines it replaces still stand in its place, a match
+            // elsewhere is only a copy.
+            if at != hunk.place && hunk.fits(&hunk.before, lines, hunk.place) {
+                return false;
             }
-            found.is_some()
+            lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
+            // So it is if `git apply` would have changed other lines than these.
+            hunk.closest(&hunk.before, lines) == Some(at)
         })
     }
 }
 
 impl Hunk {
+    /// Where `part`, its lines before or after, stands closest to its place. Of
+    /// two as close, `git apply` picks the later.
+    fn closest(&self, part: &[String], lines: &[String]) -> Option<usize> {
+        (0..=lines.len())
+            .filter(|&at| self.fits(part, lines, at))
+            .min_by_key(|&at| (at.abs_diff(self.place), Reverse(at)))
+    }
+
     /// Whether `part`, the hunk's lines before or after, stands at index `at`
     /// of `lines`. Like `git apply`, holds a hunk at either end of the file to
     /// that end. Else one that only deletes lines there would match a file that
@@ -121,7 +130,7 @@ impl Hunk {
     fn fits(&self, part: &[String], lines: &[String], at: usize) -> bool {
         lines.get(at..).is_some_and(|rest| {
             rest.starts_with(part)
-                && (self.line > 1 || at == 0)
+                && (self.place > 0 || at == 0)
                 && (!self.at_end || rest.len() == part.len())
         })
     }
@@ -175,7 +184,7 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
                 continue;
             };
             change.hunks.push(Hunk {
-                line: start,
+                place: start.saturating_sub(1),
                 ..Hunk::default()
             });
             (before, after) = (old, new);
