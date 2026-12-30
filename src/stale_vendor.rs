@@ -305,7 +305,7 @@ fn reference(package: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use std::env::temp_dir;
-    use std::fs::{create_dir_all, remove_dir_all, remove_file, write};
+    use std::fs::{create_dir_all, read_to_string, remove_dir_all, remove_file, write};
     use std::process::id;
 
     use super::*;
@@ -557,6 +557,30 @@ mod tests {
             let run = bash_in(&project.app(), "vendor/bin/pest");
             assert!(run.is_none(), "{old} to {new}");
         }
+    }
+
+    #[test]
+    fn passes_a_patch_that_cannot_be_undone() {
+        let project = Project::new("opaque");
+        let hunk = "@@ -1,2 +1,2 @@\n-loop\n+stop\n z\n";
+        project.patched(&[hunk], "loop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+        for headers in [
+            "--- \"a/src/Caf\\303\\251.php\"\n+++ \"b/src/Caf\\303\\251.php\"\n",
+            "index 1..2 120000\n--- a/src/W.php\n+++ b/src/W.php\n",
+        ] {
+            write(project.app().join("0.patch"), format!("{headers}{hunk}")).unwrap();
+            let run = bash_in(&project.app(), "vendor/bin/pest");
+            assert!(run.is_none(), "{headers}");
+        }
+
+        // GNU patch may apply it where its context differs.
+        project.patched(&[hunk], "loop\nz\n");
+        let lock = project.app().join("patches.lock.json");
+        let json = read_to_string(&lock).unwrap();
+        let freeform = r#""extra": {"freeform": {"executable": "patch"}}, "url""#;
+        write(&lock, json.replace("\"url\"", freeform)).unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]

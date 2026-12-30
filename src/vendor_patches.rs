@@ -7,15 +7,22 @@
 //!
 //! So the patches in patches.lock.json are undone in memory, last to first, which
 //! shows each one the files as it left them. One whose result is not there was
-//! never applied, or was applied in another edition. A patch that was fetched
-//! from a URL, or that renames or copies a file, cannot be undone here. It is not
-//! checked, nor are those before it.
+//! never applied, or was applied in another edition. Some patches cannot be
+//! undone here: one fetched from a URL, one that renames or copies a file, changes
+//! a symlink or has a quoted file name, and one with a patch tool of its own, which
+//! may apply it loosely. Such a patch is not checked, nor are those before it.
 
 use std::collections::HashMap;
 use std::fs::read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
+
+/// Starts of header lines that `parse` gives up on. Git quotes a file name that
+/// is not plain ASCII, and escapes it.
+const UNREADABLE: &[&str] = &["rename from ", "copy from ", "--- \"", "+++ \""];
+/// What the headers of a patch to a symlink end in, its file mode.
+const SYMLINK: &str = " 120000";
 
 /// The lines of one hunk before and after it is applied.
 #[derive(Default)]
@@ -66,6 +73,9 @@ pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
             .flatten()
             .rev()
             .map_while(|patch| {
+                if patch.pointer("/extra/freeform").is_some() {
+                    return None;
+                }
                 let url = patch.get("url")?.as_str()?;
                 let depth = patch.get("depth").and_then(Value::as_u64).unwrap_or(1);
                 let text = read(project.join(url)).ok()?;
@@ -122,7 +132,7 @@ impl Hunk {
 }
 
 /// The changes in a unified diff, with `depth` leading directories dropped from
-/// its paths, or None if it renames or copies a file.
+/// its paths, or None if it cannot be undone.
 fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
     let mut changes: Vec<Change> = Vec::new();
     let mut from = None;
@@ -149,7 +159,8 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
                 after = usize::saturating_sub(after, 1);
             }
             hunk.at_end = matches!(mark, Some('+' | '-'));
-        } else if line.starts_with("rename from ") || line.starts_with("copy from ") {
+        } else if UNREADABLE.iter().any(|start| line.starts_with(start)) || line.ends_with(SYMLINK)
+        {
             return None;
         } else if let Some(path) = line.strip_prefix("--- ") {
             from = target(path, depth);
