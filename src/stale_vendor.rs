@@ -3,7 +3,8 @@
 //! A pull or merge that changes composer.lock leaves vendor/ on the old
 //! versions, and tests or migrations that need the new ones fail in ways that
 //! hide the cause. Comparing the lock with vendor/composer/installed.json names
-//! it before the run starts.
+//! it before the run starts. So does looking for the project's Composer patches,
+//! which an install leaves out of a package it has no reason to touch.
 //!
 //! The project is the nearest directory holding composer.lock, looking up from
 //! where the run starts or from the `artisan` it names. A missing
@@ -20,20 +21,31 @@ use serde_json::{from_slice, Value};
 use crate::payload::Payload;
 use crate::script::{launch, locate, plain, scripts};
 use crate::shell::{basename, unversioned};
+use crate::vendor_patches::unpatched;
 
 /// Drifted packages listed in the reason before the rest are summarized.
 const SHOWN: usize = 5;
 
 /// Composer subcommands that bring vendor/ in line with the lock.
 const INSTALLS: &[&str] = &["install", "i", "update", "u"];
+/// Those that reinstall every patched package, then run an install.
+const REPATCHES: &[&str] = &["patches-repatch", "prp"];
 
 const DENY: &str = "DENIED: vendor/ is out of sync with composer.lock.";
+const DENY_UNPATCHED: &str = "DENIED: vendor/ lacks patches this project applies to its packages.";
 
 const ADVICE: &str = "Run `composer install` in that directory first. It installs exactly what the
 lock pins and changes no dependency. A merge, pull or checkout that changes
 composer.lock leaves vendor/ behind, and code or migrations that expect the new
 versions then fail. A test suite that rebuilds its database per test retries the
 failing migration every time, so the run looks hung rather than failing fast.";
+
+const REPATCH_ADVICE: &str =
+    "Run `composer patches-repatch` in that directory first. It reinstalls the
+patched packages with every patch in patches.lock.json, then runs
+`composer install`. An install alone is not enough: it patches only a package it
+installs or updates, so it skips a patch that is newer than the package. Code
+that relies on the patch then fails, or hangs if the patch fixes a loop.";
 
 pub fn check(payload: &Payload) -> Option<String> {
     let command = &payload.command;
@@ -46,14 +58,18 @@ pub fn check(payload: &Payload) -> Option<String> {
     }
 
     let mut in_sync: Vec<PathBuf> = Vec::new();
+    let mut installs = false;
     for script in scripts(command, &payload.cwd).ok()? {
         for (command, dir) in script.commands.iter().zip(&script.dirs) {
             let words = plain(command);
             let Some(run) = launch(&words) else {
                 continue;
             };
-            if run.name == "composer" && run.args.iter().any(|a| INSTALLS.contains(a)) {
-                return None;
+            if run.name == "composer" {
+                if run.args.iter().any(|a| REPATCHES.contains(a)) {
+                    return None;
+                }
+                installs |= run.args.iter().any(|a| INSTALLS.contains(a));
             }
             // From the program as written, which holds its directory.
             let run = &words[words.len() - run.args.len() - 1..];
@@ -63,8 +79,14 @@ pub fn check(payload: &Payload) -> Option<String> {
             if in_sync.contains(&project) {
                 continue;
             }
-            if let Some(lines) = drift(&project) {
-                return Some(denial(&project, &lines));
+            // An install patches the packages it changes, so only the others
+            // can be left without a patch.
+            let drifted = drift(&project).unwrap_or_default();
+            let names: Vec<String> = drifted.iter().map(|d| d.package.clone()).collect();
+            let missing = unpatched(&project, &names);
+            let drifted = if installs { Vec::new() } else { drifted };
+            if !drifted.is_empty() || !missing.is_empty() {
+                return Some(denial(&project, missing, drifted));
             }
             in_sync.push(project);
         }
@@ -121,25 +143,50 @@ fn project_of(base: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn denial(project: &Path, lines: &[String]) -> String {
+fn denial(project: &Path, missing: Vec<String>, drifted: Vec<Drift>) -> String {
+    let (deny, advice) = if missing.is_empty() {
+        (DENY, ADVICE)
+    } else {
+        (DENY_UNPATCHED, REPATCH_ADVICE)
+    };
+    let mut lines = missing;
+    lines.extend(drifted.into_iter().map(|d| d.text));
     let shown: Vec<String> = lines.iter().take(SHOWN).map(|l| format!("  {l}")).collect();
     let more = match lines.len().saturating_sub(SHOWN) {
         0 => String::new(),
         n => format!("\n  and {n} more"),
     };
     format!(
-        "{DENY}\n\nIn {}:\n{}{more}\n\n{ADVICE}",
+        "{deny}\n\nIn {}:\n{}{more}\n\n{advice}",
         project.display(),
         shown.join("\n")
     )
 }
 
-/// How vendor/ differs from the lock, one line per package, or None when they
-/// match, the lock cannot be read or installed.json is not valid.
-fn drift(project: &Path) -> Option<Vec<String>> {
+/// A package that differs from the lock, and how.
+struct Drift {
+    package: String,
+    text: String,
+}
+
+impl Drift {
+    fn new(package: &str, how: &str) -> Drift {
+        Drift {
+            package: package.to_string(),
+            text: format!("{package}: {how}"),
+        }
+    }
+}
+
+/// How vendor/ differs from the lock, or None when the lock cannot be read or
+/// installed.json is not valid.
+fn drift(project: &Path) -> Option<Vec<Drift>> {
     let lock: Value = from_slice(&read(project.join("composer.lock")).ok()?).ok()?;
     let Ok(bytes) = read(project.join("vendor/composer/installed.json")) else {
-        return Some(vec!["vendor/ is not installed".to_string()]);
+        return Some(vec![Drift {
+            package: String::new(),
+            text: "vendor/ is not installed".to_string(),
+        }]);
     };
     let installed: Value = from_slice(&bytes).ok()?;
     let with_dev = installed
@@ -152,7 +199,7 @@ fn drift(project: &Path) -> Option<Vec<String>> {
         have.insert(package.get("name")?.as_str()?, package);
     }
 
-    let mut lines: Vec<String> = Vec::new();
+    let mut drifted: Vec<Drift> = Vec::new();
     let mut locked: Vec<&str> = Vec::new();
     let sections: &[&str] = if with_dev {
         &["packages", "packages-dev"]
@@ -170,17 +217,14 @@ fn drift(project: &Path) -> Option<Vec<String>> {
             locked.push(name);
             let wanted = version(want);
             match have.get(name) {
-                None => lines.push(format!("{name}: locked {wanted}, not installed")),
+                None => drifted.push(Drift::new(name, &format!("locked {wanted}, not installed"))),
                 Some(got) if version(got) != wanted => {
-                    lines.push(format!(
-                        "{name}: locked {wanted}, installed {}",
-                        version(got)
-                    ));
+                    let how = format!("locked {wanted}, installed {}", version(got));
+                    drifted.push(Drift::new(name, &how));
                 }
                 Some(got) if reference(got) != reference(want) => {
-                    lines.push(format!(
-                        "{name}: locked {wanted} at a different commit than installed"
-                    ));
+                    let how = format!("locked {wanted} at a different commit than installed");
+                    drifted.push(Drift::new(name, &how));
                 }
                 Some(_) => {}
             }
@@ -193,13 +237,11 @@ fn drift(project: &Path) -> Option<Vec<String>> {
         .collect();
     extra.sort_unstable();
     for name in extra {
-        lines.push(format!(
-            "{name}: installed {}, no longer locked",
-            version(have[name])
-        ));
+        let how = format!("installed {}, no longer locked", version(have[name]));
+        drifted.push(Drift::new(name, &how));
     }
 
-    (!lines.is_empty()).then_some(lines)
+    Some(drifted)
 }
 
 fn version(package: &Value) -> &str {
@@ -257,6 +299,28 @@ mod tests {
         fn installed(&self, packages: &str, dev: bool) {
             let json = format!(r#"{{"packages": [{packages}], "dev": {dev}}}"#);
             write(self.app().join("vendor/composer/installed.json"), json).unwrap();
+        }
+
+        /// Locks acme/widgets at the installed version, with `patches` for its
+        /// one source file, which holds `source`.
+        fn patched(&self, patches: &[&str], source: &str) {
+            let widgets = package("acme/widgets", "v2.0.0", "aaa");
+            self.lock(&widgets, "");
+            self.installed(&widgets, true);
+            let mut locked = Vec::new();
+            for (i, hunk) in patches.iter().enumerate() {
+                let diff = format!("--- a/src/W.php\n+++ b/src/W.php\n{hunk}");
+                write(self.app().join(format!("{i}.patch")), diff).unwrap();
+                locked.push(format!(r#"{{"url": "{i}.patch", "depth": 1}}"#));
+            }
+            let json = format!(
+                r#"{{"patches": {{"acme/widgets": [{}]}}}}"#,
+                locked.join(", ")
+            );
+            write(self.app().join("patches.lock.json"), json).unwrap();
+            let src = self.app().join("vendor/acme/widgets/src");
+            create_dir_all(&src).unwrap();
+            write(src.join("W.php"), source).unwrap();
         }
     }
 
@@ -367,6 +431,38 @@ mod tests {
         );
         assert!(reason.contains("acme/new: locked v1.0.0, not installed"));
         assert!(reason.contains("acme/old: installed v3.0.0, no longer locked"));
+    }
+
+    #[test]
+    fn denies_a_test_run_without_a_patch_that_an_install_would_skip() {
+        let project = Project::new("unpatched");
+        let patch = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
+        project.patched(&[patch], "top\na\nloop\nz\n");
+        for command in ["vendor/bin/pest", "composer install && vendor/bin/pest"] {
+            let reason = bash_in(&project.app(), command).unwrap();
+            assert!(reason.contains("composer patches-repatch"), "{command}");
+        }
+        let fixed = "composer patches-repatch && vendor/bin/pest";
+        assert!(bash_in(&project.app(), fixed).is_none());
+
+        project.patched(&[patch], "top\na\nstop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // The patch was edited after it was applied.
+        project.patched(&[patch], "top\na\nhalt\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+    }
+
+    #[test]
+    fn passes_a_patch_whose_lines_a_later_patch_changed() {
+        let project = Project::new("stacked");
+        let first = "@@ -1,3 +1,3 @@\n a\n-b\n+c\n z\n";
+        let second = "@@ -1,3 +1,3 @@\n a\n-c\n+d\n z\n";
+        project.patched(&[first, second], "a\nd\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+        project.patched(&[first, second], "a\nc\nz\n");
+        let reason = bash_in(&project.app(), "vendor/bin/pest").unwrap();
+        assert!(reason.contains("1.patch") && !reason.contains("0.patch"));
     }
 
     #[test]

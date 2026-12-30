@@ -26,6 +26,7 @@ mod shell;
 mod stale_shells;
 mod stale_vendor;
 mod trusted_hosts;
+mod vendor_patches;
 mod waiter_loop;
 
 use std::env::args;
