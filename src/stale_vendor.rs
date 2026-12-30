@@ -702,6 +702,7 @@ mod tests {
             "--- \"a/src/Caf\\303\\251.php\"\n+++ \"b/src/Caf\\303\\251.php\"\n",
             "diff --git a/src/W.php b/src/W.php\nindex 1..2 120000\n\
              --- a/src/W.php\n+++ b/src/W.php\n",
+            "diff --git a/lib b/lib\nindex 1..2 160000\n--- a/lib\n+++ b/lib\n",
         ] {
             write(project.app().join("0.patch"), format!("{headers}{hunk}")).unwrap();
             let run = bash_in(&project.app(), "vendor/bin/pest");

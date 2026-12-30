@@ -9,8 +9,9 @@
 //! shows each one the files as it left them. One whose result is not there was
 //! never applied, or was applied in another edition. Some patches cannot be
 //! undone here: one fetched from a URL, one that renames or copies a file, changes
-//! a symlink or has a quoted file name, and one with a patch tool of its own, which
-//! may apply it loosely. Such a patch is not checked, nor are those before it.
+//! a symlink or a submodule, or has a quoted file name, and one with a patch tool
+//! of its own, which may apply it loosely. Such a patch is not checked, nor are
+//! those before it.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -20,9 +21,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{from_slice, Value};
 
 /// What starts a line of git's own headers if the patch renames or copies a file,
-/// and what ends one, its file mode, if it changes a symlink.
+/// and what ends one, its file mode, if it changes a symlink or a submodule.
 const MOVES: &[&str] = &["rename from ", "copy from "];
-const SYMLINK: &str = " 120000";
+const LINKS: &[&str] = &[" 120000", " 160000"];
 
 /// The lines of one hunk before and after it is applied.
 #[derive(Default)]
@@ -235,7 +236,8 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
         } else if line.is_empty() {
             header = false;
         } else if header
-            && (line.ends_with(SYMLINK) || MOVES.iter().any(|start| line.starts_with(start)))
+            && (LINKS.iter().any(|end| line.ends_with(end))
+                || MOVES.iter().any(|start| line.starts_with(start)))
         {
             return None;
         } else if let Some((old, new)) = file_header(&text[i..]) {
