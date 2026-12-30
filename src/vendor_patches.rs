@@ -47,9 +47,9 @@ struct Change {
 /// The text of the files the patches change. An absent file has none.
 type Files = HashMap<PathBuf, String>;
 
-/// One line per locked patch that vendor/ lacks. Packages in `skip` are left
-/// out, as are those not installed.
-pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
+/// One line per locked patch that is missing from its package. `roots` holds the
+/// directories of the packages to check, by name.
+pub fn unpatched(project: &Path, roots: &HashMap<String, PathBuf>) -> Vec<String> {
     let Some(lock) = read(project.join("patches.lock.json"))
         .ok()
         .and_then(|bytes| from_slice::<Value>(&bytes).ok())
@@ -62,10 +62,9 @@ pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
 
     let mut lines = Vec::new();
     for (package, patches) in packages {
-        let root = project.join("vendor").join(package);
-        if skip.contains(package) || !root.is_dir() {
+        let Some(root) = roots.get(package) else {
             continue;
-        }
+        };
         // composer-patches drops a patch whose content repeats an earlier one.
         let mut seen = HashSet::new();
         let applied: Vec<&Value> = patches
@@ -91,7 +90,7 @@ pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
                 let text = String::from_utf8_lossy(&text);
                 Some((url, parse(&text, usize::try_from(depth).ok()?)?))
             })
-            .filter(|(_, changes)| !changes.iter().rev().all(|c| c.undo(&root, &mut files)))
+            .filter(|(_, changes)| !changes.iter().rev().all(|c| c.undo(root, &mut files)))
             .map(|(url, _)| format!("{package}: {url} is not applied"))
             .collect();
         missing.reverse();

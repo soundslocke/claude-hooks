@@ -105,19 +105,14 @@ pub fn check(payload: &Payload) -> Option<String> {
             if repatches {
                 return Some(DENY_CHAINED.to_string());
             }
-            let Some((drifted, patches)) = drift(&project, installs) else {
+            let Some((drifted, current)) = drift(&project, installs) else {
                 continue;
             };
             // An install patches the packages it changes, so only the others
             // can be left without a patch. One the line deletes or reinstalls
             // is not excused: it gets the old edition of a patch that was
             // edited and not relocked.
-            let names: Vec<String> = drifted.iter().map(|d| d.package.clone()).collect();
-            let missing = if patches {
-                unpatched(&project, &names)
-            } else {
-                Vec::new()
-            };
+            let missing = unpatched(&project, &current);
             let drifted = if installs.is_some() {
                 Vec::new()
             } else {
@@ -202,14 +197,14 @@ fn project_of(base: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn denial(project: &Path, missing: Vec<String>, drifted: Vec<Drift>) -> String {
+fn denial(project: &Path, missing: Vec<String>, drifted: Vec<String>) -> String {
     let (deny, advice) = if missing.is_empty() {
         (DENY, ADVICE)
     } else {
         (DENY_UNPATCHED, REPATCH_ADVICE)
     };
     let mut lines = missing;
-    lines.extend(drifted.into_iter().map(|d| d.text));
+    lines.extend(drifted);
     let shown: Vec<String> = lines.iter().take(SHOWN).map(|l| format!("  {l}")).collect();
     let more = match lines.len().saturating_sub(SHOWN) {
         0 => String::new(),
@@ -222,34 +217,16 @@ fn denial(project: &Path, missing: Vec<String>, drifted: Vec<Drift>) -> String {
     )
 }
 
-/// A package that differs from the lock, and how.
-struct Drift {
-    package: String,
-    text: String,
-}
-
-impl Drift {
-    fn new(package: &str, how: &str) -> Drift {
-        Drift {
-            package: package.to_string(),
-            text: format!("{package}: {how}"),
-        }
-    }
-}
-
-/// How vendor/ differs from the lock, and whether composer-patches is meant to be
-/// in it. Removing the plugin leaves patches.lock.json behind. `dev` is whether an
-/// install about to run covers dev packages, or None to go by the last one. None
-/// when the lock cannot be read or installed.json is not valid.
-fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<Drift>, bool)> {
+/// How vendor/ differs from the lock, and the directories of the packages that do
+/// not, by name. The latter is empty unless composer-patches is meant to be among
+/// them, since removing the plugin leaves patches.lock.json behind. `dev` is
+/// whether an install about to run covers dev packages, or None to go by the last
+/// one. None when the lock cannot be read or installed.json is not valid.
+fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<String>, HashMap<String, PathBuf>)> {
     let lock: Value = from_slice(&read(project.join("composer.lock")).ok()?).ok()?;
     let Ok(bytes) = read(project.join("vendor/composer/installed.json")) else {
         // An install then installs every package, and patches it.
-        let missing = Drift {
-            package: String::new(),
-            text: "vendor/ is not installed".to_string(),
-        };
-        return Some((vec![missing], false));
+        return Some((vec!["vendor/ is not installed".to_string()], HashMap::new()));
     };
     let installed: Value = from_slice(&bytes).ok()?;
     let with_dev = dev
@@ -258,12 +235,15 @@ fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<Drift>, bool)> {
 
     let mut have: HashMap<&str, &Value> = HashMap::new();
     for package in installed.get("packages")?.as_array()? {
-        if on_disk(project, package) {
+        // `patches-repatch` deletes the directory first, and if its install then
+        // fails, installed.json still lists the package.
+        if directory(project, package).is_none_or(|dir| dir.is_dir()) {
             have.insert(package.get("name")?.as_str()?, package);
         }
     }
 
-    let mut drifted: Vec<Drift> = Vec::new();
+    let mut drifted: Vec<String> = Vec::new();
+    let mut current: HashMap<String, PathBuf> = HashMap::new();
     let mut locked: Vec<&str> = Vec::new();
     let sections: &[&str] = if with_dev {
         &["packages", "packages-dev"]
@@ -281,16 +261,17 @@ fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<Drift>, bool)> {
             locked.push(name);
             let wanted = version(want);
             match have.get(name) {
-                None => drifted.push(Drift::new(name, &format!("locked {wanted}, not installed"))),
+                None => drifted.push(format!("{name}: locked {wanted}, not installed")),
                 Some(got) if version(got) != wanted => {
-                    let how = format!("locked {wanted}, installed {}", version(got));
-                    drifted.push(Drift::new(name, &how));
+                    let got = version(got);
+                    drifted.push(format!("{name}: locked {wanted}, installed {got}"));
                 }
-                Some(got) if reference(got) != reference(want) => {
-                    let how = format!("locked {wanted} at a different commit than installed");
-                    drifted.push(Drift::new(name, &how));
+                Some(got) if reference(got) != reference(want) => drifted.push(format!(
+                    "{name}: locked {wanted} at a different commit than installed"
+                )),
+                Some(got) => {
+                    current.extend(directory(project, got).map(|dir| (name.to_string(), dir)));
                 }
-                Some(_) => {}
             }
         }
     }
@@ -301,21 +282,21 @@ fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<Drift>, bool)> {
         .collect();
     extra.sort_unstable();
     for name in extra {
-        let how = format!("installed {}, no longer locked", version(have[name]));
-        drifted.push(Drift::new(name, &how));
+        let got = version(have[name]);
+        drifted.push(format!("{name}: installed {got}, no longer locked"));
+    }
+    if !locked.contains(&PATCHER) {
+        current.clear();
     }
 
-    Some((drifted, locked.contains(&PATCHER)))
+    Some((drifted, current))
 }
 
-/// Whether an installed package's directory is there. `patches-repatch` deletes
-/// it first, and if its install then fails, installed.json still lists the
-/// package. A metapackage has no directory.
-fn on_disk(project: &Path, package: &Value) -> bool {
-    match package.get("install-path").and_then(Value::as_str) {
-        Some(path) => project.join("vendor/composer").join(path).is_dir(),
-        None => true,
-    }
+/// The directory of an installed package, which an installer plugin may put
+/// outside vendor/. A metapackage has none.
+fn directory(project: &Path, package: &Value) -> Option<PathBuf> {
+    let path = package.get("install-path")?.as_str()?;
+    Some(project.join("vendor/composer").join(path))
 }
 
 fn version(package: &Value) -> &str {
@@ -336,10 +317,14 @@ fn reference(package: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use std::env::temp_dir;
-    use std::fs::{create_dir_all, read_to_string, remove_dir_all, remove_file, write};
+    use std::fs::{create_dir_all, read_to_string, remove_dir_all, remove_file, rename, write};
     use std::process::id;
 
     use super::*;
+
+    /// A package as installed.json lists it.
+    const WIDGETS: &str = r#"{"name": "acme/widgets", "version": "v2.0.0",
+        "source": {"reference": "aaa"}, "install-path": "../acme/widgets"}"#;
 
     fn bash_in(cwd: &Path, command: &str) -> Option<String> {
         check(&Payload {
@@ -378,11 +363,7 @@ mod tests {
         /// Locks acme/widgets at the installed version, with `patches` for its
         /// one source file, which holds `source`.
         fn patched(&self, patches: &[&str], source: &str) {
-            let packages = format!(
-                "{}, {}",
-                package("acme/widgets", "v2.0.0", "aaa"),
-                package(PATCHER, "2.0.0", "bbb")
-            );
+            let packages = format!("{WIDGETS}, {}", package(PATCHER, "2.0.0", "bbb"));
             self.lock(&packages, "");
             self.installed(&packages, true);
             let mut locked = Vec::new();
@@ -540,14 +521,13 @@ mod tests {
 
         // composer-patches was removed, so nothing is meant to apply it.
         project.patched(&[patch], "top\na\nloop\nz\n");
-        let widgets = package("acme/widgets", "v2.0.0", "aaa");
-        project.lock(&widgets, "");
-        project.installed(&widgets, true);
+        project.lock(WIDGETS, "");
+        project.installed(WIDGETS, true);
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
 
         // It is a dev package, which this install left out.
-        project.lock(&widgets, &package(PATCHER, "2.0.0", "bbb"));
-        project.installed(&widgets, false);
+        project.lock(WIDGETS, &package(PATCHER, "2.0.0", "bbb"));
+        project.installed(WIDGETS, false);
         assert!(bash_in(&project.app(), "php artisan migrate").is_none());
         // This install adds it, but skips the package it should patch.
         let install = "composer install && vendor/bin/pest";
@@ -569,6 +549,16 @@ mod tests {
         project.patched(&[patch], "top\na\nloop\nz\n");
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
         assert!(bash_in(&project.app(), install).is_none());
+
+        // An installer plugin put the package outside vendor/.
+        project.patched(&[patch], "top\na\nloop\nz\n");
+        let app = project.app();
+        rename(app.join("vendor/acme/widgets"), app.join("widgets")).unwrap();
+        let moved = WIDGETS.replace("../acme/widgets", "../../widgets");
+        let packages = format!("{moved}, {}", package(PATCHER, "2.0.0", "bbb"));
+        project.installed(&packages, true);
+        let reason = bash_in(&app, "vendor/bin/pest").unwrap();
+        assert!(reason.contains("acme/widgets: 0.patch"));
     }
 
     #[test]
@@ -780,10 +770,8 @@ mod tests {
     #[test]
     fn denies_a_test_run_when_a_failed_repatch_deleted_a_package() {
         let project = Project::new("deleted");
-        project.lock(&package("acme/widgets", "v2.0.0", "aaa"), "");
-        let listed = r#"{"name": "acme/widgets", "version": "v2.0.0",
-            "source": {"reference": "aaa"}, "install-path": "../acme/widgets"}"#;
-        project.installed(listed, true);
+        project.lock(WIDGETS, "");
+        project.installed(WIDGETS, true);
         let reason = bash_in(&project.app(), "vendor/bin/pest").unwrap();
         assert!(reason.contains("acme/widgets: locked v2.0.0, not installed"));
         create_dir_all(project.app().join("vendor/acme/widgets")).unwrap();
