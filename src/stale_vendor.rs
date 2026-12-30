@@ -745,6 +745,13 @@ mod tests {
             assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
         }
 
+        // Applied eight lines above its place, where the second change's result
+        // stands closer to the first one's place than its own.
+        let patch = "@@ -9,3 +9,3 @@\n a\n-r\n+s\n z\n\
+                     @@ -13,5 +13,5 @@\n a\n-q\n+s\n z\n-o\n+n\n y\n";
+        project.patched(&[patch], "a\ns\nz\n1\na\ns\nz\nn\ny\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
         // Applied two lines above its place, where what it adds ends in the lines
         // that it goes between.
         let patch = "@@ -4,2 +4,4 @@\n end\n+b\n+end\n c\n";
@@ -827,6 +834,13 @@ mod tests {
         // The second patch cannot be read, so what it changed is unknown.
         project.patched(&[first, second], "a\nd\nz\n");
         remove_file(project.app().join("1.patch")).unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // The second patch deleted a line from between others that are all alike, so
+        // where it stood is only clear from the first.
+        let first = "@@ -8,2 +8,4 @@\n a\n+c\n+a\n a\n";
+        let second = "@@ -8,3 +8,2 @@\n a\n-c\n a\n";
+        project.patched(&[first, second], "u\na\na\na\na\na\na\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
 
         // The second patch took the final newline, and a blank line before it.

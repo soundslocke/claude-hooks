@@ -17,8 +17,10 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::read;
+use std::ops::Range;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 
 use serde_json::{from_slice, Value};
 
@@ -32,6 +34,10 @@ const EXEMPT: &[&str] = &[
 /// and what ends one, its file mode, if it changes a symlink or a submodule.
 const MOVES: &[&str] = &["rename from ", "copy from "];
 const LINKS: &[&str] = &[" 120000", " 160000"];
+
+/// How many ways to undo a change are followed. There is more than one only where
+/// lines repeat.
+const TRIES: usize = 8;
 
 /// The lines of one hunk before and after it is applied.
 #[derive(Default)]
@@ -51,8 +57,9 @@ struct Change {
     deletes: bool,
 }
 
-/// The text of the files the patches change. An absent file has none.
-type Files = HashMap<PathBuf, String>;
+/// The texts that the files the patches change may have had. That of an absent
+/// file is empty.
+type Files = HashMap<PathBuf, Vec<String>>;
 
 /// One line per locked patch that is missing from its package. `roots` holds the
 /// directories of the packages to check, by name.
@@ -117,46 +124,70 @@ impl Change {
     /// Takes the change back out of `files`, which are read from `root` when
     /// first needed. Returns false, and leaves them alone, if it is not in them.
     fn undo(&self, root: &Path, files: &mut Files) -> bool {
-        let text = files
+        let texts = files
             .entry(self.path.clone())
-            .or_insert_with(|| decode(&read(root.join(&self.path)).unwrap_or_default()));
+            .or_insert_with(|| vec![decode(&read(root.join(&self.path)).unwrap_or_default())]);
+        let mut undone: Vec<String> = texts.iter().flat_map(|t| self.originals(t)).collect();
+        undone.truncate(TRIES);
+        let applied = !undone.is_empty();
+        if applied {
+            *texts = undone;
+        }
+        applied
+    }
+
+    /// The texts that `git apply` would have made `text` of. There are several if
+    /// the lines that the change leaves also stand elsewhere.
+    fn originals(&self, text: &str) -> Vec<String> {
         // If .gitattributes gives the file CRLF, `git apply` fits a patch without
         // it all the same, and writes every line back with it.
         let crlf = text.contains('\n')
             && text.matches("\r\n").count() == text.matches('\n').count()
             && !self.has_crlf();
         let end = if crlf { "\r\n" } else { "\n" };
+        let ended = text.is_empty() || text.ends_with('\n');
         let lines: Vec<String> = text.split_terminator(end).map(str::to_string).collect();
-        // `git apply` never changes a line twice, so no two hunks share one. In
-        // the copy they are looked up in, a line that is taken becomes one that
-        // no hunk can hold.
-        let mut open = lines.clone();
-        let mut found = Vec::new();
+
+        // The lines each hunk may have left, those closest to its place first.
+        // `git apply` never changes a line twice, so no two hunks share one.
+        let mut tries: Vec<Vec<Range<usize>>> = vec![Vec::new()];
         for hunk in &self.hunks {
-            let Some(at) = hunk.closest(&hunk.after, &open) else {
-                return false;
-            };
-            open[at..at + hunk.after.len()].fill("\n".to_string());
-            found.push((at, hunk));
+            let spots = hunk.spots(&hunk.after, &lines);
+            let mut longer = Vec::new();
+            for taken in &tries {
+                for spot in &spots {
+                    let apart = |t: &Range<usize>| spot.end <= t.start || t.end <= spot.start;
+                    if longer.len() < TRIES && taken.iter().all(apart) {
+                        longer.push([taken, from_ref(spot)].concat());
+                    }
+                }
+            }
+            tries = longer;
         }
-        found.sort_by_key(|&(at, _)| Reverse(at));
-        let mut undone = lines.clone();
-        for (at, hunk) in found {
-            undone.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
-        }
-        // What was found is only a copy if `git apply` would have changed other
-        // lines than these. The hunks are judged together, since two that change
-        // twin blocks alike may have been undone in each other's.
-        let applied = self.redo(undone.clone()).as_ref() == Some(&lines);
-        if applied {
-            let ended = text.is_empty() || text.ends_with('\n');
-            *text = undone.join(end);
+
+        let mut originals: Vec<String> = Vec::new();
+        for spots in tries {
+            let mut found: Vec<(Range<usize>, &Hunk)> =
+                spots.into_iter().zip(&self.hunks).collect();
+            found.sort_by_key(|(spot, _)| Reverse(spot.start));
+            let mut undone = lines.clone();
+            for (spot, hunk) in found {
+                undone.splice(spot, hunk.before.iter().cloned());
+            }
+            // They are only a copy if `git apply` would have changed other lines.
+            if self.redo(undone.clone()).as_ref() != Some(&lines) {
+                continue;
+            }
+            let mut original = undone.join(end);
             // A blank last line would be lost without it.
             if undone.last().is_some_and(|last| ended || last.is_empty()) {
-                text.push_str(end);
+                original.push_str(end);
+            }
+            if !originals.contains(&original) {
+                originals.push(original);
             }
         }
-        applied
+        originals
     }
 
     fn has_crlf(&self) -> bool {
@@ -169,25 +200,28 @@ impl Change {
     /// `lines` with the change made where `git apply` would make it, or None if
     /// it does not fit.
     fn redo(&self, mut lines: Vec<String>) -> Option<Vec<String>> {
-        // Changed lines are taken here, as in `undo`.
+        // In the copy that hunks are looked up in, a line that is changed becomes
+        // one that no hunk can hold, since none is changed twice.
         let mut open = lines.clone();
         for hunk in &self.hunks {
-            let at = hunk.closest(&hunk.before, &open)?;
-            let span = at..at + hunk.before.len();
-            open.splice(span.clone(), hunk.after.iter().map(|_| "\n".to_string()));
-            lines.splice(span, hunk.after.iter().cloned());
+            let spot = hunk.spots(&hunk.before, &open).into_iter().next()?;
+            open.splice(spot.clone(), hunk.after.iter().map(|_| "\n".to_string()));
+            lines.splice(spot, hunk.after.iter().cloned());
         }
         Some(lines)
     }
 }
 
 impl Hunk {
-    /// Where `part`, its lines before or after, stands closest to its place. Of
-    /// two as close, `git apply` picks the later.
-    fn closest(&self, part: &[String], lines: &[String]) -> Option<usize> {
-        (0..=lines.len())
+    /// Where `part`, its lines before or after, stands in `lines`. The spot closest
+    /// to its place, which `git apply` picks, comes first, and of two as close the
+    /// later one.
+    fn spots(&self, part: &[String], lines: &[String]) -> Vec<Range<usize>> {
+        let mut spots: Vec<usize> = (0..=lines.len())
             .filter(|&at| self.fits(part, lines, at))
-            .min_by_key(|&at| (at.abs_diff(self.place), Reverse(at)))
+            .collect();
+        spots.sort_by_key(|&at| (at.abs_diff(self.place), Reverse(at)));
+        spots.into_iter().map(|at| at..at + part.len()).collect()
     }
 
     /// Whether `part`, the hunk's lines before or after, stands at index `at`
