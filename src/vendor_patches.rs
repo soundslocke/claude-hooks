@@ -146,7 +146,8 @@ impl Change {
         if applied {
             let ended = text.is_empty() || text.ends_with('\n');
             *text = undone.join(end);
-            if ended && !undone.is_empty() {
+            // A blank last line would be lost without it.
+            if undone.last().is_some_and(|last| ended || last.is_empty()) {
                 text.push_str(end);
             }
         }

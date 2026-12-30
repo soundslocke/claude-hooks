@@ -782,6 +782,12 @@ mod tests {
         project.patched(&[first, second], "a\nd\nz\n");
         remove_file(project.app().join("1.patch")).unwrap();
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // The second patch took the final newline, and a blank line before it.
+        let first = "@@ -1,2 +1,3 @@\n a\n b\n+\n";
+        let second = "@@ -1,3 +1,2 @@\n a\n-b\n-\n+c\n\\ No newline at end of file\n";
+        project.patched(&[first, second], "a\nc");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]
