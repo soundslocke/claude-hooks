@@ -107,7 +107,7 @@ impl Change {
         let lines = files.entry(self.path.clone()).or_insert_with(|| {
             let bytes = read(root.join(&self.path)).unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes);
-            text.lines().map(str::to_string).collect()
+            lines(&text).map(str::to_string).collect()
         });
         // `git apply` never changes a line twice, so no two hunks share one. In
         // the copy they are looked up in, a line that is taken becomes one that
@@ -179,6 +179,12 @@ impl Hunk {
     }
 }
 
+/// The lines of `text`, which keep any carriage return. A patch may be there
+/// only to remove those, and `git apply` compares them too.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_terminator('\n')
+}
+
 /// The changes in a unified diff, with `depth` leading directories dropped from
 /// its paths, or None if it cannot be undone.
 fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
@@ -187,7 +193,7 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
     // Lines the current hunk still has to come, before and after. They tell a
     // removed line that starts with `--` from the header of the next file.
     let (mut before, mut after) = (0, 0);
-    for line in text.lines() {
+    for line in lines(text) {
         if before > 0 || after > 0 {
             let Some(hunk) = changes.last_mut().and_then(|c| c.hunks.last_mut()) else {
                 break;

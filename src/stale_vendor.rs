@@ -597,6 +597,16 @@ mod tests {
     }
 
     #[test]
+    fn denies_a_test_run_without_a_patch_to_line_endings() {
+        let project = Project::new("endings");
+        let patch = "@@ -1,2 +1,2 @@\n-a\r\n+a\n z\n";
+        project.patched(&[patch], "a\r\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+        project.patched(&[patch], "a\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+    }
+
+    #[test]
     fn denies_a_test_run_without_a_patch_whose_result_stands_elsewhere() {
         let project = Project::new("twins");
         let patch = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
