@@ -44,8 +44,8 @@ struct Change {
     hunks: Vec<Hunk>,
 }
 
-/// The lines of the files the patches change. An absent file has none.
-type Files = HashMap<PathBuf, Vec<String>>;
+/// The text of the files the patches change. An absent file has none.
+type Files = HashMap<PathBuf, String>;
 
 /// One line per locked patch that vendor/ lacks. Packages in `skip` are left
 /// out, as are those not installed.
@@ -104,17 +104,17 @@ impl Change {
     /// Takes the change back out of `files`, which are read from `root` when
     /// first needed. Returns false, and leaves them alone, if it is not in them.
     fn undo(&self, root: &Path, files: &mut Files) -> bool {
-        let lines = files.entry(self.path.clone()).or_insert_with(|| {
+        let text = files.entry(self.path.clone()).or_insert_with(|| {
             let bytes = read(root.join(&self.path)).unwrap_or_default();
-            let mut text = String::from_utf8_lossy(&bytes).into_owned();
-            // If .gitattributes gives the file CRLF, `git apply` fits a patch
-            // without it all the same, and writes every line back with it.
-            let crlf = text.matches("\r\n").count() == text.matches('\n').count();
-            if crlf && !self.has_crlf() {
-                text = text.replace("\r\n", "\n");
-            }
-            lines(&text).map(str::to_string).collect()
+            String::from_utf8_lossy(&bytes).into_owned()
         });
+        // If .gitattributes gives the file CRLF, `git apply` fits a patch without
+        // it all the same, and writes every line back with it.
+        let crlf = text.contains('\n')
+            && text.matches("\r\n").count() == text.matches('\n').count()
+            && !self.has_crlf();
+        let end = if crlf { "\r\n" } else { "\n" };
+        let lines: Vec<String> = text.split_terminator(end).map(str::to_string).collect();
         // `git apply` never changes a line twice, so no two hunks share one. In
         // the copy they are looked up in, a line that is taken becomes one that
         // no hunk can hold.
@@ -141,9 +141,13 @@ impl Change {
         // So it is if `git apply` would have changed other lines than these. The
         // hunks are judged together, since two that change twin blocks alike may
         // have been undone in each other's.
-        let applied = self.redo(undone.clone()).as_ref() == Some(lines);
+        let applied = self.redo(undone.clone()).as_ref() == Some(&lines);
         if applied {
-            *lines = undone;
+            let ended = text.is_empty() || text.ends_with('\n');
+            *text = undone.join(end);
+            if ended && !undone.is_empty() {
+                text.push_str(end);
+            }
         }
         applied
     }

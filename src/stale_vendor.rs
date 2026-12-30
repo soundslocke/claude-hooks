@@ -618,6 +618,11 @@ mod tests {
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
         project.patched(&[patch], "loop\r\nz\r\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+
+        // Another patch to that file does have it.
+        let other = "@@ -3,2 +3,2 @@\n c\r\n-x\r\n+y\r\n";
+        project.patched(&[other, patch], "stop\r\nz\r\nc\r\ny\r\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]
