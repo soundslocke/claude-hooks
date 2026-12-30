@@ -80,9 +80,6 @@ pub fn check(payload: &Payload) -> Option<String> {
     let mut in_sync: Vec<PathBuf> = Vec::new();
     // Set once the line installs or updates, to whether that covers dev packages.
     let mut installs: Option<bool> = None;
-    // What the line removes, and the packages it names to `composer reinstall`.
-    let mut removed: Vec<PathBuf> = Vec::new();
-    let mut reinstalled: Vec<String> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     // Looked for first, since a `bash -c` string comes after the line it is in.
     let repatches = scripts
@@ -99,12 +96,6 @@ pub fn check(payload: &Payload) -> Option<String> {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
                     installs = Some(!args.contains(&"--no-dev"));
                 }
-                let named = args.iter().skip_while(|a| **a != "reinstall");
-                reinstalled.extend(named.map(|a| a.to_string()));
-            }
-            if run.name == "rm" {
-                let paths = run.args.iter().map(|a| a.trim_end_matches("/*"));
-                removed.extend(paths.map(|path| locate(path, dir)));
             }
             // From the program as written, which holds its directory.
             let run = &words[words.len() - run.args.len() - 1..];
@@ -120,21 +111,13 @@ pub fn check(payload: &Payload) -> Option<String> {
             let Some((drifted, patches)) = drift(&project, installs) else {
                 continue;
             };
-            // An install patches the packages it changes or finds gone, which is
-            // all of them without installed.json. Only the others can be left
-            // without a patch.
-            let vendor = project.join("vendor");
-            let gone = |path: &str| {
-                installs.is_some() && removed.iter().any(|r| vendor.join(path).starts_with(r))
-            };
-            let patched_by_line = |package: &str| {
-                drifted.iter().any(|d| d.package == package)
-                    || reinstalled.iter().any(|name| covers(name, package))
-                    || gone(package)
-                    || gone("composer/installed.json")
-            };
+            // An install patches the packages it changes, so only the others
+            // can be left without a patch. One the line deletes or reinstalls
+            // is not excused: it gets the old edition of a patch that was
+            // edited and not relocked.
+            let names: Vec<String> = drifted.iter().map(|d| d.package.clone()).collect();
             let missing = if patches {
-                unpatched(&project, patched_by_line)
+                unpatched(&project, &names)
             } else {
                 Vec::new()
             };
@@ -170,15 +153,6 @@ fn composer_args<'a>(run: &Launch<'a>) -> Option<&'a [&'a str]> {
         (name, args) = (basename(program), rest);
     }
     matches!(name, "composer" | "composer.phar").then_some(args)
-}
-
-/// Whether `name`, as given to `composer reinstall`, covers `package`. A `*` in it
-/// stands for any text.
-fn covers(name: &str, package: &str) -> bool {
-    match name.split_once('*') {
-        Some((start, end)) => package.starts_with(start) && package.ends_with(end),
-        None => name == package,
-    }
 }
 
 /// Where a test or migration run finds its project: the directory of the
@@ -552,24 +526,13 @@ mod tests {
         project.patched(&[patch], "top\na\nstop\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
 
-        // These reinstall the package, which patches it.
-        project.patched(&[patch], "top\na\nloop\nz\n");
-        for command in [
-            "rm -rf vendor && composer install && vendor/bin/pest",
-            "rm -rf vendor/* && composer install && vendor/bin/pest",
-            "rm -rf vendor/acme/widgets && composer install && vendor/bin/pest",
-            "rm -rf vendor/composer && composer install && vendor/bin/pest",
-            "composer reinstall acme/widgets && vendor/bin/pest",
-            "composer reinstall 'acme/*' && vendor/bin/pest",
-        ] {
-            assert!(bash_in(&project.app(), command).is_none(), "{command}");
-        }
-        let other = "rm -rf vendor/acme/other && composer install && vendor/bin/pest";
-        assert!(bash_in(&project.app(), other).is_some());
-
-        // The patch was edited after it was applied.
+        // The patch was edited after it was applied. Until it is relocked, a
+        // reinstall applies the old edition again.
         project.patched(&[patch], "top\na\nhalt\nz\n");
-        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+        let reinstall = "rm -rf vendor/acme/widgets && composer install && vendor/bin/pest";
+        for command in ["vendor/bin/pest", reinstall] {
+            assert!(bash_in(&project.app(), command).is_some(), "{command}");
+        }
 
         // A repatch would delete the package, then fail on the broken lock.
         project.patched(&[patch], "top\na\nloop\nz\n");

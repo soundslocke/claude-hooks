@@ -45,9 +45,9 @@ struct Change {
 /// The lines of the files the patches change. An absent file has none.
 type Files = HashMap<PathBuf, Vec<String>>;
 
-/// One line per locked patch that vendor/ lacks. Packages that `skip` picks are
-/// left out, as are those not installed.
-pub fn unpatched(project: &Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
+/// One line per locked patch that vendor/ lacks. Packages in `skip` are left
+/// out, as are those not installed.
+pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
     let Some(lock) = read(project.join("patches.lock.json"))
         .ok()
         .and_then(|bytes| from_slice::<Value>(&bytes).ok())
@@ -61,7 +61,7 @@ pub fn unpatched(project: &Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
     let mut lines = Vec::new();
     for (package, patches) in packages {
         let root = project.join("vendor").join(package);
-        if skip(package) || !root.is_dir() {
+        if skip.contains(package) || !root.is_dir() {
             continue;
         }
         // composer-patches drops a patch whose content repeats an earlier one.
