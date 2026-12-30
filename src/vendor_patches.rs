@@ -117,8 +117,9 @@ impl Change {
                 return false;
             };
             // If the lines it replaces still stand in its place, a match
-            // elsewhere is only a copy.
-            if at != hunk.place && hunk.fits(&hunk.before, lines, hunk.place) {
+            // elsewhere is only a copy. Lines an earlier hunk took do not count,
+            // since `git apply` passed them over.
+            if at != hunk.place && hunk.fits(&hunk.before, &open, hunk.place) {
                 return false;
             }
             open[at..at + hunk.after.len()].fill("\n".to_string());

@@ -646,6 +646,7 @@ mod tests {
         };
         for (line, source) in [
             (9, "1\n2\n3\n4\nt\na\ns\ny\nb\nc\nz\nq\ny\nb\nd\nz\n"),
+            (8, "1\n2\n3\n4\nt\na\ns\ny\nb\nc\nz\nq\ny\nb\nd\nz\n"),
             (5, "t\na\ns\ny\nb\nd\nz\nq\ny\nb\nd\nz\n"),
         ] {
             project.patched(&[&patch(line)], source);
