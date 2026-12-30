@@ -347,9 +347,13 @@ mod tests {
         /// Locks acme/widgets at the installed version, with `patches` for its
         /// one source file, which holds `source`.
         fn patched(&self, patches: &[&str], source: &str) {
-            let widgets = package("acme/widgets", "v2.0.0", "aaa");
-            self.lock(&widgets, "");
-            self.installed(&widgets, true);
+            let packages = format!(
+                "{}, {}",
+                package("acme/widgets", "v2.0.0", "aaa"),
+                package("cweagans/composer-patches", "2.0.0", "bbb")
+            );
+            self.lock(&packages, "");
+            self.installed(&packages, true);
             let mut locked = Vec::new();
             for (i, hunk) in patches.iter().enumerate() {
                 let diff = format!("--- a/src/W.php\n+++ b/src/W.php\n{hunk}");
@@ -496,6 +500,13 @@ mod tests {
         // A repatch would delete the package, then fail on the broken lock.
         project.patched(&[patch], "top\na\nloop\nz\n");
         write(project.app().join("composer.lock"), "<<<<<<< HEAD").unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // composer-patches was removed, so nothing is meant to apply it.
+        project.patched(&[patch], "top\na\nloop\nz\n");
+        let widgets = package("acme/widgets", "v2.0.0", "aaa");
+        project.lock(&widgets, "");
+        project.installed(&widgets, true);
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
 
         // Without installed.json an install reinstalls every package.

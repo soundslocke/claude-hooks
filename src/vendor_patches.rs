@@ -13,10 +13,13 @@
 //! may apply it loosely. Such a patch is not checked, nor are those before it.
 
 use std::collections::HashMap;
-use std::fs::read;
+use std::fs::{read, read_to_string};
 use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
+
+/// The entry of the plugin that applies the patches, as composer.lock writes it.
+const PLUGIN: &str = r#""name": "cweagans/composer-patches""#;
 
 /// Starts of header lines that `parse` gives up on. Git quotes a file name that
 /// is not plain ASCII, and escapes it.
@@ -46,8 +49,11 @@ type Files = HashMap<PathBuf, Vec<String>>;
 
 /// One line per locked patch that vendor/ lacks. Packages in `skip` are left
 /// out, as are those not installed, which without installed.json is all of them.
+/// So are all once composer-patches is removed, which leaves its lock behind.
 pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
-    if !project.join("vendor/composer/installed.json").is_file() {
+    if !project.join("vendor/composer/installed.json").is_file()
+        || !read_to_string(project.join("composer.lock")).is_ok_and(|lock| lock.contains(PLUGIN))
+    {
         return Vec::new();
     }
     let Some(lock) = read(project.join("patches.lock.json"))
