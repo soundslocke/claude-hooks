@@ -140,13 +140,13 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
         } else if let Some(path) = line.strip_prefix("--- ") {
             from = target(path, depth);
         } else if let Some(path) = line.strip_prefix("+++ ") {
-            // Of `W.php` and `W.php.orig`, `git apply` changes the first.
-            let paths = [from.take(), target(path, depth)];
+            let path = match (from.take(), target(path, depth)) {
+                // `git apply` takes `W.php` to `W.php.new` as a change to `W.php`.
+                (Some(old), Some(new)) if new.starts_with(old) => old,
+                (old, new) => new.or(old)?,
+            };
             changes.push(Change {
-                path: paths
-                    .into_iter()
-                    .flatten()
-                    .min_by_key(|p| p.as_os_str().len())?,
+                path: PathBuf::from(path),
                 hunks: Vec::new(),
             });
         } else if let Some((start, old, new)) = hunk_header(line) {
@@ -164,10 +164,13 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
 }
 
 /// The path in a file header, or None for /dev/null.
-fn target(header: &str, depth: usize) -> Option<PathBuf> {
+fn target(header: &str, depth: usize) -> Option<&str> {
     // `diff` puts a timestamp after a tab.
     let path = header.split('\t').next()?.trim_end();
-    (path != "/dev/null").then(|| Path::new(path).components().skip(depth).collect())
+    if path == "/dev/null" {
+        return None;
+    }
+    path.splitn(depth + 1, '/').nth(depth)
 }
 
 /// The line a hunk is at once applied, and its line counts before and after:

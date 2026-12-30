@@ -484,6 +484,23 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_file_of_a_patch_whose_headers_name_two() {
+        let project = Project::new("names");
+        let hunk = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
+        project.patched(&[hunk], "a\nstop\nz\n");
+        for (old, new) in [
+            ("W.php", "W.php.new"),
+            ("W.php.orig", "W.php"),
+            ("W.old", "W.php"),
+        ] {
+            let diff = format!("--- a/src/{old}\n+++ b/src/{new}\n{hunk}");
+            write(project.app().join("0.patch"), diff).unwrap();
+            let run = bash_in(&project.app(), "vendor/bin/pest");
+            assert!(run.is_none(), "{old} to {new}");
+        }
+    }
+
+    #[test]
     fn passes_a_patch_whose_lines_a_later_patch_changed() {
         let project = Project::new("stacked");
         let first = "@@ -1,3 +1,3 @@\n a\n-b\n+c\n z\n";
