@@ -77,9 +77,9 @@ pub fn check(payload: &Payload) -> Option<String> {
         return None;
     }
 
-    // The projects the line has installed or updated so far, and whether that
-    // covers dev packages.
-    let mut installs: HashMap<PathBuf, bool> = HashMap::new();
+    // The installs and updates on the line so far: the directory of each, and
+    // whether it covers dev packages.
+    let mut installs: Vec<(PathBuf, bool)> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     // Looked for first, since a `bash -c` string comes after the line it is in.
     let repatches = scripts
@@ -95,7 +95,7 @@ pub fn check(payload: &Payload) -> Option<String> {
             if let Some(args) = composer_args(&run) {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
                     let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
-                    installs.extend(project_of(&working_dir(args, dir)).map(|p| (p, !no_dev)));
+                    installs.push((working_dir(args, dir), !no_dev));
                 }
             }
             // From the program as written, which holds its directory.
@@ -106,7 +106,12 @@ pub fn check(payload: &Payload) -> Option<String> {
             if repatches {
                 return Some(DENY_CHAINED.to_string());
             }
-            let install = installs.get(&project).copied();
+            // One in a directory only known at runtime may be for this project.
+            let install = installs
+                .iter()
+                .rev()
+                .find(|(dir, _)| !dir.is_absolute() || project_of(dir).as_ref() == Some(&project))
+                .map(|&(_, dev)| dev);
             let Some((drifted, current)) = drift(&project, install) else {
                 continue;
             };
@@ -452,6 +457,7 @@ mod tests {
             "git diff composer.lock",
             "cat test.php",
             "composer install && php artisan test",
+            "composer install -d \"$PWD\" && php artisan test",
             "cd .. && composer install -d app && cd app && php artisan test",
             "cd .. && composer --working-dir=app install && php app/artisan test",
             "composer show phpunit/phpunit",
