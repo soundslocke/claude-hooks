@@ -501,6 +501,11 @@ mod tests {
         // The lines the first patch replaced also stand elsewhere in the file.
         project.patched(&[first, second], "a\nd\nz\na\nb\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // The second patch cannot be read, so what it changed is unknown.
+        project.patched(&[first, second], "a\nd\nz\n");
+        remove_file(project.app().join("1.patch")).unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]

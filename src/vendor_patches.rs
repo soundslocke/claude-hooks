@@ -7,8 +7,9 @@
 //!
 //! So the patches in patches.lock.json are undone in memory, last to first, which
 //! shows each one the files as it left them. One whose result is not there was
-//! never applied, or was applied in another edition. Patches fetched from a URL
-//! are not checked.
+//! never applied, or was applied in another edition. A patch that was fetched
+//! from a URL, or that renames or copies a file, cannot be undone here. It is not
+//! checked, nor are those before it.
 
 use std::collections::HashMap;
 use std::fs::read;
@@ -16,26 +17,25 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
-/// The lines of one hunk before and after it is applied, and the line it is at
-/// afterwards.
+/// The lines of one hunk before and after it is applied.
+#[derive(Default)]
 struct Hunk {
-    line: usize,
     before: Vec<String>,
     after: Vec<String>,
+    /// The line it is at once applied, counted from 1.
+    line: usize,
     /// Whether no unchanged line follows its last change.
     at_end: bool,
 }
 
-/// The lines of the files the patches change, or None for one that is absent.
-type Files = HashMap<PathBuf, Option<Vec<String>>>;
-
-/// One file a patch changes. A missing path means the patch creates or deletes
-/// the file.
+/// What a patch does to one file.
 struct Change {
-    from: Option<PathBuf>,
-    to: Option<PathBuf>,
+    path: PathBuf,
     hunks: Vec<Hunk>,
 }
+
+/// The lines of the files the patches change. An absent file has none.
+type Files = HashMap<PathBuf, Vec<String>>;
 
 /// One line per locked patch that vendor/ lacks. Packages in `skip` are left
 /// out, as are those not installed, which without installed.json is all of them.
@@ -59,23 +59,19 @@ pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
         if skip.contains(package) || !root.is_dir() {
             continue;
         }
-        let patches: Vec<(&str, Vec<Change>)> = patches
+        let mut files = Files::new();
+        let mut missing: Vec<String> = patches
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|patch| {
+            .rev()
+            .map_while(|patch| {
                 let url = patch.get("url")?.as_str()?;
                 let depth = patch.get("depth").and_then(Value::as_u64).unwrap_or(1);
                 let text = read(project.join(url)).ok()?;
                 let text = String::from_utf8_lossy(&text);
-                Some((url, parse(&text, usize::try_from(depth).ok()?)))
+                Some((url, parse(&text, usize::try_from(depth).ok()?)?))
             })
-            .collect();
-
-        let mut files = Files::new();
-        let mut missing: Vec<String> = patches
-            .iter()
-            .rev()
             .filter(|(_, changes)| !changes.iter().rev().all(|c| c.undo(&root, &mut files)))
             .map(|(url, _)| format!("{package}: {url} is not applied"))
             .collect();
@@ -87,26 +83,14 @@ pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
 
 impl Change {
     /// Takes the change back out of `files`, which are read from `root` when
-    /// first needed. Returns false, leaving them alone, if it is not in them.
+    /// first needed. Returns false if it is not in them.
     fn undo(&self, root: &Path, files: &mut Files) -> bool {
-        for path in [&self.from, &self.to].into_iter().flatten() {
-            if !files.contains_key(path) {
-                let lines = read(root.join(path)).ok().map(|bytes| {
-                    let text = String::from_utf8_lossy(&bytes);
-                    text.lines().map(str::to_string).collect()
-                });
-                files.insert(path.clone(), lines);
-            }
-        }
-        let mut lines = match (&self.from, &self.to) {
-            (_, Some(to)) => match &files[to] {
-                Some(lines) => lines.clone(),
-                None => return false,
-            },
-            (Some(from), None) if files[from].is_some() => return false,
-            _ => Vec::new(),
-        };
-        for hunk in self.hunks.iter().rev() {
+        let lines = files.entry(self.path.clone()).or_insert_with(|| {
+            let bytes = read(root.join(&self.path)).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            text.lines().map(str::to_string).collect()
+        });
+        self.hunks.iter().rev().all(|hunk| {
             // The closest match, as `git apply` picks. Like it, hold a hunk at
             // either end of the file to that end. Else one that only deletes
             // lines there would match a file that still has them.
@@ -115,24 +99,17 @@ impl Change {
                 .filter(|&at| hunk.line > 1 || at == 0)
                 .filter(|&at| !hunk.at_end || at + hunk.after.len() == lines.len())
                 .min_by_key(|at| hunk.line.abs_diff(at + 1));
-            let Some(at) = found else {
-                return false;
-            };
-            lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
-        }
-        if let Some(to) = &self.to {
-            files.insert(to.clone(), None);
-        }
-        if let Some(from) = &self.from {
-            files.insert(from.clone(), Some(lines));
-        }
-        true
+            if let Some(at) = found {
+                lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
+            }
+            found.is_some()
+        })
     }
 }
 
 /// The changes in a unified diff, with `depth` leading directories dropped from
-/// its paths.
-fn parse(text: &str, depth: usize) -> Vec<Change> {
+/// its paths, or None if it renames or copies a file.
+fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
     let mut changes: Vec<Change> = Vec::new();
     let mut from = None;
     // Lines the current hunk still has to come, before and after. They tell a
@@ -158,12 +135,13 @@ fn parse(text: &str, depth: usize) -> Vec<Change> {
                 after = usize::saturating_sub(after, 1);
             }
             hunk.at_end = matches!(mark, Some('+' | '-'));
+        } else if line.starts_with("rename from ") || line.starts_with("copy from ") {
+            return None;
         } else if let Some(path) = line.strip_prefix("--- ") {
             from = target(path, depth);
         } else if let Some(path) = line.strip_prefix("+++ ") {
             changes.push(Change {
-                from: from.take(),
-                to: target(path, depth),
+                path: target(path, depth).or(from.take())?,
                 hunks: Vec::new(),
             });
         } else if let Some((start, old, new)) = hunk_header(line) {
@@ -172,14 +150,12 @@ fn parse(text: &str, depth: usize) -> Vec<Change> {
             };
             change.hunks.push(Hunk {
                 line: start,
-                before: Vec::new(),
-                after: Vec::new(),
-                at_end: false,
+                ..Hunk::default()
             });
             (before, after) = (old, new);
         }
     }
-    changes
+    Some(changes)
 }
 
 /// The path in a file header, or None for /dev/null.
