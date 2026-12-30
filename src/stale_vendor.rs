@@ -670,6 +670,23 @@ mod tests {
     }
 
     #[test]
+    fn passes_a_patch_listed_twice_but_applied_once() {
+        let project = Project::new("twice");
+        let hunk = "@@ -1,2 +1,2 @@\n-loop\n+stop\n z\n";
+        project.patched(&[hunk, hunk], "stop\nz\n");
+        let lock = project.app().join("patches.lock.json");
+        let json = read_to_string(&lock).unwrap();
+        write(&lock, json.replace("\"url\"", r#""sha256": "abc", "url""#)).unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+        write(
+            project.app().join("vendor/acme/widgets/src/W.php"),
+            "loop\nz\n",
+        )
+        .unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+    }
+
+    #[test]
     fn denies_a_test_run_when_a_failed_repatch_deleted_a_package() {
         let project = Project::new("deleted");
         project.lock(&package("acme/widgets", "v2.0.0", "aaa"), "");

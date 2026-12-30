@@ -13,7 +13,7 @@
 //! may apply it loosely. Such a patch is not checked, nor are those before it.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::read;
 use std::path::{Path, PathBuf};
 
@@ -64,11 +64,20 @@ pub fn unpatched(project: &Path, skip: impl Fn(&str) -> bool) -> Vec<String> {
         if skip(package) || !root.is_dir() {
             continue;
         }
-        let mut files = Files::new();
-        let mut missing: Vec<String> = patches
+        // composer-patches drops a patch whose content repeats an earlier one.
+        let mut seen = HashSet::new();
+        let applied: Vec<&Value> = patches
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|patch| {
+                let hash = patch.get("sha256").and_then(Value::as_str);
+                hash.is_none_or(|hash| seen.insert(hash))
+            })
+            .collect();
+        let mut files = Files::new();
+        let mut missing: Vec<String> = applied
+            .into_iter()
             .rev()
             .map_while(|patch| {
                 if patch.pointer("/extra/freeform").is_some() {
