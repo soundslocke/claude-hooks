@@ -36,8 +36,11 @@ struct Change {
 }
 
 /// One line per locked patch that vendor/ lacks. Packages in `skip` are left
-/// out, as are those not installed.
+/// out, as are those not installed, which without installed.json is all of them.
 pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
+    if !project.join("vendor/composer/installed.json").is_file() {
+        return Vec::new();
+    }
     let Some(lock) = read(project.join("patches.lock.json"))
         .ok()
         .and_then(|bytes| from_slice::<Value>(&bytes).ok())

@@ -196,7 +196,9 @@ fn drift(project: &Path) -> Option<Vec<Drift>> {
 
     let mut have: HashMap<&str, &Value> = HashMap::new();
     for package in installed.get("packages")?.as_array()? {
-        have.insert(package.get("name")?.as_str()?, package);
+        if on_disk(project, package) {
+            have.insert(package.get("name")?.as_str()?, package);
+        }
     }
 
     let mut drifted: Vec<Drift> = Vec::new();
@@ -244,6 +246,16 @@ fn drift(project: &Path) -> Option<Vec<Drift>> {
     Some(drifted)
 }
 
+/// Whether an installed package's directory is there. `patches-repatch` deletes
+/// it first, and if its install then fails, installed.json still lists the
+/// package. A metapackage has no directory.
+fn on_disk(project: &Path, package: &Value) -> bool {
+    match package.get("install-path").and_then(Value::as_str) {
+        Some(path) => project.join("vendor/composer").join(path).is_dir(),
+        None => true,
+    }
+}
+
 fn version(package: &Value) -> &str {
     package
         .get("version")
@@ -262,7 +274,7 @@ fn reference(package: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use std::env::temp_dir;
-    use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::fs::{create_dir_all, remove_dir_all, remove_file, write};
     use std::process::id;
 
     use super::*;
@@ -451,6 +463,11 @@ mod tests {
         // The patch was edited after it was applied.
         project.patched(&[patch], "top\na\nhalt\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+
+        // Without installed.json an install reinstalls every package.
+        remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
+        let install = "composer install && vendor/bin/pest";
+        assert!(bash_in(&project.app(), install).is_none());
     }
 
     #[test]
@@ -470,6 +487,19 @@ mod tests {
 
         // The lines the first patch replaced also stand elsewhere in the file.
         project.patched(&[first, second], "a\nd\nz\na\nb\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+    }
+
+    #[test]
+    fn denies_a_test_run_when_a_failed_repatch_deleted_a_package() {
+        let project = Project::new("deleted");
+        project.lock(&package("acme/widgets", "v2.0.0", "aaa"), "");
+        let listed = r#"{"name": "acme/widgets", "version": "v2.0.0",
+            "source": {"reference": "aaa"}, "install-path": "../acme/widgets"}"#;
+        project.installed(listed, true);
+        let reason = bash_in(&project.app(), "vendor/bin/pest").unwrap();
+        assert!(reason.contains("acme/widgets: locked v2.0.0, not installed"));
+        create_dir_all(project.app().join("vendor/acme/widgets")).unwrap();
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
