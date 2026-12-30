@@ -551,6 +551,12 @@ mod tests {
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
         project.patched(&[patch], "a\nstop\nz\na\nloop\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // Applied two lines above its place. What it deleted drew the twin
+        // block below it nearer.
+        let patch = "@@ -5,5 +5,2 @@\n a\n-x\n-y\n-loop\n z\n";
+        project.patched(&[patch], "1\n2\na\nz\n3\na\nx\ny\nloop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]

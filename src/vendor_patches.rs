@@ -107,13 +107,14 @@ impl Change {
             text.lines().map(str::to_string).collect()
         });
         self.hunks.iter().rev().all(|hunk| {
-            let before = hunk.closest(&hunk.before, lines);
-            // Further off than the lines it replaces, what the hunk leaves is
-            // only a copy elsewhere in the file.
-            let found = hunk
-                .closest(&hunk.after, lines)
-                .filter(|(away, _)| before.is_none_or(|(nearer, _)| nearer >= *away));
-            if let Some((_, at)) = found {
+            let place = hunk.line.saturating_sub(1);
+            // The closest match, as `git apply` picks. If the lines it replaces
+            // still stand in its place, a match elsewhere is only a copy.
+            let found = (0..=lines.len())
+                .filter(|&at| hunk.fits(&hunk.after, lines, at))
+                .min_by_key(|at| at.abs_diff(place))
+                .filter(|&at| at == place || !hunk.fits(&hunk.before, lines, place));
+            if let Some(at) = found {
                 lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
             }
             found.is_some()
@@ -122,18 +123,16 @@ impl Change {
 }
 
 impl Hunk {
-    /// How far from the hunk's line `part`, its lines before or after, stands
-    /// in `lines`, and at which index. The closest match, as `git apply` picks.
-    fn closest(&self, part: &[String], lines: &[String]) -> Option<(usize, usize)> {
-        // Like `git apply`, hold a hunk at either end of the file to that end.
-        // Else one that only deletes lines there would match a file that still
-        // has them.
-        (0..=lines.len())
-            .filter(|&at| lines[at..].starts_with(part))
-            .filter(|&at| self.line > 1 || at == 0)
-            .filter(|&at| !self.at_end || at + part.len() == lines.len())
-            .map(|at| (self.line.abs_diff(at + 1), at))
-            .min()
+    /// Whether `part`, the hunk's lines before or after, stands at index `at`
+    /// of `lines`. Like `git apply`, holds a hunk at either end of the file to
+    /// that end. Else one that only deletes lines there would match a file that
+    /// still has them.
+    fn fits(&self, part: &[String], lines: &[String], at: usize) -> bool {
+        lines.get(at..).is_some_and(|rest| {
+            rest.starts_with(part)
+                && (self.line > 1 || at == 0)
+                && (!self.at_end || rest.len() == part.len())
+        })
     }
 }
 
