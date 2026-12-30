@@ -86,11 +86,6 @@ pub fn git<'a>(words: &'a [&'a str], dir: &Path) -> Option<Git<'a>> {
     })
 }
 
-/// Whether `git` only creates a branch where the checkout already is.
-pub fn stays(git: &Git) -> bool {
-    created(git).is_some_and(|created| created.start_point.is_none())
-}
-
 /// What the guard needs to know about the repository a command runs in.
 struct Repo {
     remotes: HashSet<String>,
@@ -229,19 +224,19 @@ fn is_set_upstream_flag(arg: &str) -> bool {
 }
 
 /// A branch a command creates.
-struct Created<'a> {
+pub struct Created<'a> {
     name: &'a str,
     /// The command up to the name, such as `checkout -b `.
     creates: String,
     /// The path `worktree add` takes before the start point.
     path: Option<&'a str>,
-    start_point: Option<&'a str>,
+    pub start_point: Option<&'a str>,
     no_track: bool,
 }
 
 /// checkout -b / switch -c / worktree add -b / branch <name>, each with an
 /// optional start point.
-fn created<'a>(git: &Git<'a>) -> Option<Created<'a>> {
+pub fn created<'a>(git: &Git<'a>) -> Option<Created<'a>> {
     let flags: &[&str] = match git.subcommand {
         "checkout" | "worktree" => &["-b", "-B"],
         "switch" => &["-c", "-C", "--create", "--force-create"],

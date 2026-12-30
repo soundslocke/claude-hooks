@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
-use crate::branch_upstream::{git, stays, Git};
+use crate::branch_upstream::{created, git, Git};
 use crate::payload::Payload;
 use crate::script::{in_order, is_partial, launch, locate, plain, scripts, takes_next, Launch};
 use crate::shell::{basename, unversioned, Command};
@@ -95,7 +95,7 @@ pub fn check(payload: &Payload) -> Option<String> {
     // The installs and updates on the line so far: the directory of each, if it is
     // known, and whether it covers dev packages.
     let mut installs: Vec<(Option<PathBuf>, bool)> = Vec::new();
-    // The repositories whose checkout the line has changed so far.
+    // What git commands on the line may have changed so far.
     let mut moved: Vec<PathBuf> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     let repatches = scripts
@@ -104,8 +104,8 @@ pub fn check(payload: &Payload) -> Option<String> {
         .any(is_patch_command);
     for (command, dir) in in_order(&scripts) {
         let words = plain(command);
-        if let Some(git) = git(&words, dir).filter(moves) {
-            moved.extend(repository_of(&git.dir));
+        if let Some(git) = git(&words, dir) {
+            moved.extend(changed(&git));
         }
         let Some(run) = launch(&words) else {
             continue;
@@ -134,7 +134,13 @@ pub fn check(payload: &Payload) -> Option<String> {
         if repatches {
             return Some(DENY_CHAINED.to_string());
         }
-        if repository_of(&project).is_some_and(|repository| moved.contains(&repository)) {
+        let judged_by = |path: &PathBuf| {
+            repository_of(path) == repository_of(&project)
+                && LOCKS
+                    .iter()
+                    .any(|lock| project.join(lock).starts_with(path))
+        };
+        if moved.iter().any(judged_by) {
             return Some(DENY_MOVED.to_string());
         }
         // One in a directory only known at runtime may be for this project.
@@ -166,20 +172,47 @@ pub fn check(payload: &Payload) -> Option<String> {
     None
 }
 
-/// Whether `git` can bring in another composer.lock or other patches.
-fn moves(git: &Git) -> bool {
-    let paths = git.args.iter().position(|a| *a == "--");
-    match git.subcommand {
-        "pull" | "merge" | "rebase" => true,
-        "reset" => ["--hard", "--keep", "--merge"]
-            .iter()
-            .any(|mode| git.args.contains(mode)),
-        "checkout" | "switch" => match paths {
-            Some(at) => git.args[at..].iter().any(|p| LOCKS.contains(&basename(p))),
-            None => !stays(git),
+/// What `git` may change in a checkout: all of the repository, or the paths that a
+/// `git checkout` of files names.
+fn changed(git: &Git) -> Vec<PathBuf> {
+    let modes = ["--hard", "--keep", "--merge"];
+    let restored = match git.subcommand {
+        "pull" | "merge" | "rebase" => Vec::new(),
+        "reset" if modes.iter().any(|mode| git.args.contains(mode)) => Vec::new(),
+        "checkout" | "switch" => match created(git) {
+            // The new branch starts where the checkout already is.
+            Some(branch) if branch.start_point.is_none() => return Vec::new(),
+            Some(_) => Vec::new(),
+            None => restored(git),
         },
-        _ => false,
+        _ => return Vec::new(),
+    };
+    if restored.is_empty() {
+        return repository_of(&git.dir).into_iter().collect();
     }
+    restored
+}
+
+/// The paths that a `git checkout` names, past any symlinks. None if it names only
+/// a branch or a commit.
+fn restored(git: &Git) -> Vec<PathBuf> {
+    let dashes = git.args.iter().position(|a| *a == "--");
+    let names = match dashes {
+        Some(at) => git.args[at + 1..].to_vec(),
+        None => git
+            .args
+            .iter()
+            .copied()
+            .filter(|a| !a.starts_with('-'))
+            .collect(),
+    };
+    let paths = names.into_iter().map(|name| locate(name, &git.dir));
+    // Without `--`, the first name may be the commit to take the files from.
+    paths
+        .enumerate()
+        .filter(|(i, path)| *i > 0 || dashes.is_some() || path.exists())
+        .map(|(_, path)| path.canonicalize().unwrap_or(path))
+        .collect()
 }
 
 /// Whether `command` is one that composer-patches adds to Composer.
@@ -714,7 +747,8 @@ mod tests {
             "git pull && php artisan migrate",
             "git checkout main && composer install && vendor/bin/pest",
             "git checkout -b fix origin/main && vendor/bin/pest",
-            "git checkout main -- composer.lock && vendor/bin/pest",
+            "git checkout main composer.lock && vendor/bin/pest",
+            "git checkout main -- . && vendor/bin/pest",
             "git -C .. reset --hard origin/main; vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
@@ -722,7 +756,7 @@ mod tests {
         for command in [
             "vendor/bin/pest && git checkout main",
             "git checkout -b fix && vendor/bin/pest",
-            "git checkout main -- src/W.php && vendor/bin/pest",
+            "git checkout main src/W.php && vendor/bin/pest",
             "git reset HEAD~1 && vendor/bin/pest",
             "git -C ../other pull && vendor/bin/pest",
         ] {
