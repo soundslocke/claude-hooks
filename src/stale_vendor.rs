@@ -611,6 +611,13 @@ mod tests {
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
         project.patched(&[patch], "a\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // .gitattributes gives the file CRLF, which its patch does not have.
+        let patch = "@@ -1,2 +1,2 @@\n-loop\n+stop\n z\n";
+        project.patched(&[patch], "stop\r\nz\r\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+        project.patched(&[patch], "loop\r\nz\r\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
     }
 
     #[test]

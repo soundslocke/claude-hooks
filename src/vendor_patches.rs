@@ -106,7 +106,13 @@ impl Change {
     fn undo(&self, root: &Path, files: &mut Files) -> bool {
         let lines = files.entry(self.path.clone()).or_insert_with(|| {
             let bytes = read(root.join(&self.path)).unwrap_or_default();
-            let text = String::from_utf8_lossy(&bytes);
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            // If .gitattributes gives the file CRLF, `git apply` fits a patch
+            // without it all the same, and writes every line back with it.
+            let crlf = text.matches("\r\n").count() == text.matches('\n').count();
+            if crlf && !self.has_crlf() {
+                text = text.replace("\r\n", "\n");
+            }
             lines(&text).map(str::to_string).collect()
         });
         // `git apply` never changes a line twice, so no two hunks share one. In
@@ -140,6 +146,13 @@ impl Change {
             *lines = undone;
         }
         applied
+    }
+
+    fn has_crlf(&self) -> bool {
+        self.hunks
+            .iter()
+            .flat_map(|hunk| hunk.before.iter().chain(&hunk.after))
+            .any(|line| line.ends_with('\r'))
     }
 
     /// `lines` with the change made where `git apply` would make it, or None if
