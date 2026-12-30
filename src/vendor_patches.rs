@@ -100,15 +100,16 @@ pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
 
 impl Change {
     /// Takes the change back out of `files`, which are read from `root` when
-    /// first needed. Returns false if it is not in them.
+    /// first needed. Returns false, and leaves them alone, if it is not in them.
     fn undo(&self, root: &Path, files: &mut Files) -> bool {
         let lines = files.entry(self.path.clone()).or_insert_with(|| {
             let bytes = read(root.join(&self.path)).unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes);
             text.lines().map(str::to_string).collect()
         });
-        self.hunks.iter().rev().all(|hunk| {
-            let Some(at) = hunk.closest(&hunk.after, lines) else {
+        let mut undone = lines.clone();
+        for hunk in self.hunks.iter().rev() {
+            let Some(at) = hunk.closest(&hunk.after, &undone) else {
                 return false;
             };
             // If the lines it replaces still stand in its place, a match
@@ -116,10 +117,31 @@ impl Change {
             if at != hunk.place && hunk.fits(&hunk.before, lines, hunk.place) {
                 return false;
             }
-            lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
-            // So it is if `git apply` would have changed other lines than these.
-            hunk.closest(&hunk.before, lines) == Some(at)
-        })
+            undone.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
+        }
+        // So it is if `git apply` would have changed other lines than these. The
+        // hunks are judged together, since two that change twin blocks alike may
+        // have been undone in each other's.
+        let applied = self.redo(undone.clone()).as_ref() == Some(lines);
+        if applied {
+            *lines = undone;
+        }
+        applied
+    }
+
+    /// `lines` with the change made where `git apply` would make it, or None if
+    /// it does not fit.
+    fn redo(&self, mut lines: Vec<String>) -> Option<Vec<String>> {
+        // `git apply` never changes a line twice, so in the copy it is matched
+        // against, a changed line becomes one that no hunk can hold.
+        let mut open = lines.clone();
+        for hunk in &self.hunks {
+            let at = hunk.closest(&hunk.before, &open)?;
+            let span = at..at + hunk.before.len();
+            open.splice(span.clone(), hunk.after.iter().map(|_| "\n".to_string()));
+            lines.splice(span, hunk.after.iter().cloned());
+        }
+        Some(lines)
     }
 }
 

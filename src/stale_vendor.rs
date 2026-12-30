@@ -609,6 +609,33 @@ mod tests {
     }
 
     #[test]
+    fn passes_a_patch_to_twin_blocks_applied_at_an_offset() {
+        let project = Project::new("offset");
+        let patch = |first: usize, second: usize| {
+            format!(
+                "@@ -{first},3 +{first},3 @@\n a\n-loop\n+stop\n z\n\
+                 @@ -{second},3 +{second},3 @@\n a\n-loop\n+stop\n z\n"
+            )
+        };
+        let source = "a\nstop\nz\n1\n2\na\nstop\nz\n";
+        // The file gained four lines, or lost five. `git apply` then makes the
+        // second change in the first block.
+        for (patch, top) in [(patch(2, 7), "1\n2\n3\n4\n5\n"), (patch(7, 12), "1\n")] {
+            project.patched(&[&patch], &format!("{top}{source}"));
+            assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+            let half = source.replacen("stop", "loop", 1);
+            project.patched(&[&patch], &format!("{top}{half}"));
+            assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+        }
+
+        // The block nearer to the second change overlaps the first, so
+        // `git apply` passes it over.
+        let patch = "@@ -2,3 +2,3 @@\n a\n-x\n+s\n y\n@@ -9,4 +9,4 @@\n y\n b\n-c\n+d\n z\n";
+        project.patched(&[patch], "1\n2\n3\n4\nt\na\ns\ny\nb\nc\nz\nq\ny\nb\nd\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+    }
+
+    #[test]
     fn finds_the_file_of_a_patch_whose_headers_name_two() {
         let project = Project::new("names");
         let hunk = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
