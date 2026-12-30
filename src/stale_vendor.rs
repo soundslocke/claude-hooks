@@ -141,14 +141,16 @@ fn is_patch_command(command: &Command) -> bool {
         })
 }
 
-/// The arguments of `run` if it is Composer, which `php` may start.
+/// The arguments of `run` if it is Composer, which `php` may start. Those from
+/// `exec` on are left out, as they are for the program it runs.
 fn composer_args<'a>(run: &Launch<'a>) -> Option<&'a [&'a str]> {
     let (mut name, mut args) = (run.name, run.args);
     if unversioned(name) == "php" {
         let (program, rest) = past_options(args).split_first()?;
         (name, args) = (basename(program), rest);
     }
-    matches!(name, "composer" | "composer.phar").then_some(args)
+    let end = args.iter().position(|a| *a == "exec");
+    matches!(name, "composer" | "composer.phar").then(|| &args[..end.unwrap_or(args.len())])
 }
 
 /// Where a test or migration run finds its project: the directory of the
@@ -445,6 +447,7 @@ mod tests {
             "timeout 100 php -d memory_limit=-1 artisan test",
             "./artisan test; composer install",
             "composer exec pest",
+            "composer exec pest -- --filter update",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
@@ -581,7 +584,11 @@ mod tests {
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
-        for command in ["composer patches-repatch", "vendor/bin/pest"] {
+        for command in [
+            "composer patches-repatch",
+            "vendor/bin/pest",
+            "composer exec pest -- --filter patches-list",
+        ] {
             assert!(bash_in(&project.app(), command).is_none(), "{command}");
         }
     }
