@@ -252,10 +252,11 @@ fn locked<'a>(lock: &'a Value, dev: bool) -> impl Iterator<Item = (&'a str, &'a 
         .filter_map(|package| Some((package.get("name")?.as_str()?, package)))
 }
 
-/// The nearest directory at or above `base` holding composer.lock. A relative
-/// one holds a variable, so where it is cannot be told.
+/// The nearest directory at or above `base` holding composer.lock, past any
+/// symlinks. A relative one holds a variable, so where it is cannot be told.
 fn project_of(base: &Path) -> Option<PathBuf> {
-    base.ancestors()
+    let real = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    real.ancestors()
         .filter(|dir| dir.is_absolute())
         .find(|dir| dir.join("composer.lock").is_file())
         .map(Path::to_path_buf)
@@ -372,6 +373,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs::{create_dir_all, read_to_string, remove_dir_all, remove_file, rename, write};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
     use std::process::id;
 
     use super::*;
@@ -518,6 +520,9 @@ mod tests {
         create_dir_all(project.app().join("tests")).unwrap();
         assert!(bash_in(&project.app().join("tests"), "php ../artisan test").is_some());
         assert!(bash_in(&project.0, "php artisan test").is_none());
+        symlink(project.app(), project.0.join("link")).unwrap();
+        let line = "composer install -d link && php app/artisan test";
+        assert!(bash_in(&project.0, line).is_none());
 
         let fresh = Project::new("locate-fresh");
         let widgets = package("acme/widgets", "v2.0.0", "aaa");
