@@ -75,7 +75,8 @@ pub fn check(payload: &Payload) -> Option<String> {
     }
 
     let mut in_sync: Vec<PathBuf> = Vec::new();
-    let mut installs = false;
+    // Set once the line installs or updates, to whether that covers dev packages.
+    let mut installs: Option<bool> = None;
     // What the line removes, and the packages it names to `composer reinstall`.
     let mut removed: Vec<PathBuf> = Vec::new();
     let mut reinstalled: Vec<String> = Vec::new();
@@ -92,7 +93,9 @@ pub fn check(payload: &Payload) -> Option<String> {
                 continue;
             };
             if run.name == "composer" {
-                installs |= run.args.iter().any(|a| INSTALLS.contains(a));
+                if run.args.iter().any(|a| INSTALLS.contains(a)) {
+                    installs = Some(!run.args.contains(&"--no-dev"));
+                }
                 let named = run.args.iter().skip_while(|a| **a != "reinstall");
                 reinstalled.extend(named.map(|a| a.to_string()));
             }
@@ -110,7 +113,7 @@ pub fn check(payload: &Payload) -> Option<String> {
             if in_sync.contains(&project) {
                 continue;
             }
-            let Some((drifted, patches)) = drift(&project) else {
+            let Some((drifted, patches)) = drift(&project, installs) else {
                 continue;
             };
             // An install patches the packages it changes or finds gone, so only
@@ -119,14 +122,19 @@ pub fn check(payload: &Payload) -> Option<String> {
             let patched_by_line = |package: &str| {
                 drifted.iter().any(|d| d.package == package)
                     || reinstalled.iter().any(|name| name == package)
-                    || (installs && removed.iter().any(|r| vendor.join(package).starts_with(r)))
+                    || (installs.is_some()
+                        && removed.iter().any(|r| vendor.join(package).starts_with(r)))
             };
             let missing = if patches {
                 unpatched(&project, patched_by_line)
             } else {
                 Vec::new()
             };
-            let drifted = if installs { Vec::new() } else { drifted };
+            let drifted = if installs.is_some() {
+                Vec::new()
+            } else {
+                drifted
+            };
             if !drifted.is_empty() || !missing.is_empty() {
                 return Some(denial(&project, missing, drifted));
             }
@@ -229,9 +237,10 @@ impl Drift {
 }
 
 /// How vendor/ differs from the lock, and whether composer-patches is meant to be
-/// in it. Removing the plugin leaves patches.lock.json behind. None when the lock
-/// cannot be read or installed.json is not valid.
-fn drift(project: &Path) -> Option<(Vec<Drift>, bool)> {
+/// in it. Removing the plugin leaves patches.lock.json behind. `dev` is whether an
+/// install about to run covers dev packages, or None to go by the last one. None
+/// when the lock cannot be read or installed.json is not valid.
+fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<Drift>, bool)> {
     let lock: Value = from_slice(&read(project.join("composer.lock")).ok()?).ok()?;
     let Ok(bytes) = read(project.join("vendor/composer/installed.json")) else {
         // An install then installs every package, and patches it.
@@ -242,9 +251,8 @@ fn drift(project: &Path) -> Option<(Vec<Drift>, bool)> {
         return Some((vec![missing], false));
     };
     let installed: Value = from_slice(&bytes).ok()?;
-    let with_dev = installed
-        .get("dev")
-        .and_then(Value::as_bool)
+    let with_dev = dev
+        .or_else(|| installed.get("dev")?.as_bool())
         .unwrap_or(true);
 
     let mut have: HashMap<&str, &Value> = HashMap::new();
@@ -547,11 +555,15 @@ mod tests {
         project.lock(&widgets, &package(PATCHER, "2.0.0", "bbb"));
         project.installed(&widgets, false);
         assert!(bash_in(&project.app(), "php artisan migrate").is_none());
+        // This install adds it, but skips the package it should patch.
+        let install = "composer install && vendor/bin/pest";
+        assert!(bash_in(&project.app(), install).is_some());
+        let without = "composer install --no-dev && php artisan migrate";
+        assert!(bash_in(&project.app(), without).is_none());
 
         // Without installed.json an install reinstalls every package.
         project.patched(&[patch], "top\na\nloop\nz\n");
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
-        let install = "composer install && vendor/bin/pest";
         assert!(bash_in(&project.app(), install).is_none());
     }
 
