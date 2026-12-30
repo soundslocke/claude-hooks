@@ -20,6 +20,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
+/// Packages that composer-patches never patches: itself and what it is built on.
+const EXEMPT: &[&str] = &[
+    "cweagans/composer-patches",
+    "cweagans/composer-configurable-plugin",
+];
+
 /// What starts a line of git's own headers if the patch renames or copies a file,
 /// and what ends one, its file mode, if it changes a symlink or a submodule.
 const MOVES: &[&str] = &["rename from ", "copy from "];
@@ -63,6 +69,9 @@ pub fn unpatched(project: &Path, roots: &HashMap<String, PathBuf>) -> Vec<String
         let Some(root) = roots.get(package) else {
             continue;
         };
+        if EXEMPT.contains(&package.as_str()) {
+            continue;
+        }
         // composer-patches drops a patch whose content repeats an earlier one.
         let mut seen = HashSet::new();
         let applied: Vec<&Value> = patches
