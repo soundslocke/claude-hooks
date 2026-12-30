@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn denies_a_test_run_without_a_patch_that_an_install_would_skip() {
         let project = Project::new("unpatched");
-        let patch = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
+        let patch = "@@ -2,3 +2,3 @@\n a\n-loop\n+stop\n z\n";
         project.patched(&[patch], "top\na\nloop\nz\n");
         for command in ["vendor/bin/pest", "composer install && vendor/bin/pest"] {
             let reason = bash_in(&project.app(), command).unwrap();
@@ -471,6 +471,16 @@ mod tests {
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
         let install = "composer install && vendor/bin/pest";
         assert!(bash_in(&project.app(), install).is_none());
+    }
+
+    #[test]
+    fn denies_a_test_run_without_a_patch_that_deletes_the_last_lines() {
+        let project = Project::new("tail");
+        let patch = "@@ -2,4 +2,3 @@\n a\n b\n c\n-loop\n";
+        project.patched(&[patch], "top\na\nb\nc\nloop\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+        project.patched(&[patch], "top\na\nb\nc\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]

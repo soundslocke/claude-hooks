@@ -22,6 +22,8 @@ struct Hunk {
     line: usize,
     before: Vec<String>,
     after: Vec<String>,
+    /// Whether no unchanged line follows its last change.
+    at_end: bool,
 }
 
 /// The lines of the files the patches change, or None for one that is absent.
@@ -105,9 +107,13 @@ impl Change {
             _ => Vec::new(),
         };
         for hunk in self.hunks.iter().rev() {
-            // The closest match, as `git apply` picks.
+            // The closest match, as `git apply` picks. Like it, hold a hunk at
+            // either end of the file to that end. Else one that only deletes
+            // lines there would match a file that still has them.
             let found = (0..=lines.len())
                 .filter(|&at| lines[at..].starts_with(&hunk.after))
+                .filter(|&at| hunk.line > 1 || at == 0)
+                .filter(|&at| !hunk.at_end || at + hunk.after.len() == lines.len())
                 .min_by_key(|at| hunk.line.abs_diff(at + 1));
             let Some(at) = found else {
                 return false;
@@ -151,6 +157,7 @@ fn parse(text: &str, depth: usize) -> Vec<Change> {
                 hunk.after.push(rest.to_string());
                 after = usize::saturating_sub(after, 1);
             }
+            hunk.at_end = matches!(mark, Some('+' | '-'));
         } else if let Some(path) = line.strip_prefix("--- ") {
             from = target(path, depth);
         } else if let Some(path) = line.strip_prefix("+++ ") {
@@ -167,6 +174,7 @@ fn parse(text: &str, depth: usize) -> Vec<Change> {
                 line: start,
                 before: Vec::new(),
                 after: Vec::new(),
+                at_end: false,
             });
             (before, after) = (old, new);
         }
