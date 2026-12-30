@@ -463,6 +463,14 @@ mod tests {
         project.patched(&[first, second], "a\nc\nz\n");
         let reason = bash_in(&project.app(), "vendor/bin/pest").unwrap();
         assert!(reason.contains("1.patch") && !reason.contains("0.patch"));
+
+        // The second patch was edited after it was applied.
+        project.patched(&[first, second], "a\ne\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+
+        // The lines the first patch replaced also stand elsewhere in the file.
+        project.patched(&[first, second], "a\nd\nz\na\nb\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]

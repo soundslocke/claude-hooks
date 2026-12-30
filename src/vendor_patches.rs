@@ -5,11 +5,10 @@
 //! package's version already matches, and nothing records that. A missing patch
 //! once left a test suite in the infinite loop it was written to fix.
 //!
-//! So each hunk of each patch in patches.lock.json is looked up in the file it
-//! changes. Finding the result means it was applied, finding the original means
-//! it was not. Finding neither means another edition of the patch was applied,
-//! unless a second patch also changes the file and may have rewritten the lines.
-//! Patches fetched from a URL are not checked.
+//! So the patches in patches.lock.json are undone in memory, last to first, which
+//! shows each one the files as it left them. One whose result is not there was
+//! never applied, or was applied in another edition. Patches fetched from a URL
+//! are not checked.
 
 use std::collections::HashMap;
 use std::fs::read;
@@ -17,12 +16,16 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
-/// The lines of one hunk before and after it is applied.
-#[derive(Default)]
+/// The lines of one hunk before and after it is applied, and the line it is at
+/// afterwards.
 struct Hunk {
+    line: usize,
     before: Vec<String>,
     after: Vec<String>,
 }
+
+/// The lines of the files the patches change, or None for one that is absent.
+type Files = HashMap<PathBuf, Option<Vec<String>>>;
 
 /// One file a patch changes. A missing path means the patch creates or deletes
 /// the file.
@@ -30,13 +33,6 @@ struct Change {
     from: Option<PathBuf>,
     to: Option<PathBuf>,
     hunks: Vec<Hunk>,
-}
-
-#[derive(PartialEq)]
-enum State {
-    Applied,
-    Missing,
-    Unclear,
 }
 
 /// One line per locked patch that vendor/ lacks. Packages in `skip` are left
@@ -71,67 +67,57 @@ pub fn unpatched(project: &Path, skip: &[String]) -> Vec<String> {
             })
             .collect();
 
-        let mut touched: HashMap<&Path, usize> = HashMap::new();
-        for change in patches.iter().flat_map(|(_, changes)| changes) {
-            if let Some(path) = change.path() {
-                *touched.entry(path).or_default() += 1;
-            }
-        }
-        for (url, changes) in &patches {
-            let states: Vec<State> = changes
-                .iter()
-                .map(|change| match change.state(&root) {
-                    State::Unclear if change.path().is_some_and(|p| touched[p] > 1) => {
-                        State::Applied
-                    }
-                    state => state,
-                })
-                .collect();
-            if states.contains(&State::Missing) {
-                lines.push(format!("{package}: {url} is not applied"));
-            } else if states.contains(&State::Unclear) {
-                lines.push(format!("{package}: {url} is applied in another edition"));
-            }
-        }
+        let mut files = Files::new();
+        let mut missing: Vec<String> = patches
+            .iter()
+            .rev()
+            .filter(|(_, changes)| !changes.iter().rev().all(|c| c.undo(&root, &mut files)))
+            .map(|(url, _)| format!("{package}: {url} is not applied"))
+            .collect();
+        missing.reverse();
+        lines.append(&mut missing);
     }
     lines
 }
 
 impl Change {
-    fn path(&self) -> Option<&Path> {
-        self.to.as_deref().or(self.from.as_deref())
-    }
-
-    fn state(&self, root: &Path) -> State {
-        let Some(path) = self.path() else {
-            return State::Applied;
+    /// Takes the change back out of `files`, which are read from `root` when
+    /// first needed. Returns false, leaving them alone, if it is not in them.
+    fn undo(&self, root: &Path, files: &mut Files) -> bool {
+        for path in [&self.from, &self.to].into_iter().flatten() {
+            if !files.contains_key(path) {
+                let lines = read(root.join(path)).ok().map(|bytes| {
+                    let text = String::from_utf8_lossy(&bytes);
+                    text.lines().map(str::to_string).collect()
+                });
+                files.insert(path.clone(), lines);
+            }
+        }
+        let mut lines = match (&self.from, &self.to) {
+            (_, Some(to)) => match &files[to] {
+                Some(lines) => lines.clone(),
+                None => return false,
+            },
+            (Some(from), None) if files[from].is_some() => return false,
+            _ => Vec::new(),
         };
-        let Ok(bytes) = read(root.join(path)) else {
-            return match (&self.from, &self.to) {
-                (_, None) => State::Applied,
-                (None, _) => State::Missing,
-                _ => State::Unclear,
+        for hunk in self.hunks.iter().rev() {
+            // The closest match, as `git apply` picks.
+            let found = (0..=lines.len())
+                .filter(|&at| lines[at..].starts_with(&hunk.after))
+                .min_by_key(|at| hunk.line.abs_diff(at + 1));
+            let Some(at) = found else {
+                return false;
             };
-        };
-        if self.to.is_none() {
-            return State::Missing;
+            lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
         }
-        let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = text.lines().collect();
-        let holds = |part: &[String]| {
-            part.is_empty() || lines.windows(part.len()).any(|window| window == part)
-        };
-        let mut state = State::Applied;
-        for hunk in &self.hunks {
-            if holds(&hunk.after) {
-                continue;
-            }
-            if !hunk.before.is_empty() && holds(&hunk.before) {
-                return State::Missing;
-            }
-            state = State::Unclear;
+        if let Some(to) = &self.to {
+            files.insert(to.clone(), None);
         }
-        state
+        if let Some(from) = &self.from {
+            files.insert(from.clone(), Some(lines));
+        }
+        true
     }
 }
 
@@ -170,11 +156,15 @@ fn parse(text: &str, depth: usize) -> Vec<Change> {
                 to: target(path, depth),
                 hunks: Vec::new(),
             });
-        } else if let Some((old, new)) = hunk_sizes(line) {
+        } else if let Some((start, old, new)) = hunk_header(line) {
             let Some(change) = changes.last_mut() else {
                 continue;
             };
-            change.hunks.push(Hunk::default());
+            change.hunks.push(Hunk {
+                line: start,
+                before: Vec::new(),
+                after: Vec::new(),
+            });
             (before, after) = (old, new);
         }
     }
@@ -188,15 +178,15 @@ fn target(header: &str, depth: usize) -> Option<PathBuf> {
     (path != "/dev/null").then(|| Path::new(path).components().skip(depth).collect())
 }
 
-/// The line counts in `@@ -1,7 +1,8 @@`. A count left out is 1.
-fn hunk_sizes(line: &str) -> Option<(usize, usize)> {
+/// The line a hunk is at once applied, and its line counts before and after:
+/// 9, 7 and 8 in `@@ -5,7 +9,8 @@`. A count left out is 1.
+fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
     let mut ranges = line.strip_prefix("@@ -")?.split(' ');
-    let size = |range: &str| match range.split_once(',') {
-        Some((_, count)) => count.parse().ok(),
-        None => Some(1),
+    let range = |text: &str| {
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
     };
-    Some((
-        size(ranges.next()?)?,
-        size(ranges.next()?.strip_prefix('+')?)?,
-    ))
+    let (_, before): (usize, usize) = range(ranges.next()?)?;
+    let (start, after) = range(ranges.next()?.strip_prefix('+')?)?;
+    Some((start, before, after))
 }
