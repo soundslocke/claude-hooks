@@ -849,6 +849,17 @@ mod tests {
     }
 
     #[test]
+    fn passes_a_patch_that_a_merge_listed_with_two_hashes() {
+        let project = Project::new("merged");
+        project.patched(&["@@ -1,2 +1,2 @@\n-loop\n+stop\n z\n"], "stop\nz\n");
+        let json = r#"{"patches": {"acme/widgets": [
+            {"url": "0.patch", "sha256": "abc", "depth": 1},
+            {"url": "0.patch", "sha256": "def", "depth": 1}]}}"#;
+        write(project.app().join("patches.lock.json"), json).unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+    }
+
+    #[test]
     fn denies_a_test_run_when_a_failed_repatch_deleted_a_package() {
         let project = Project::new("deleted");
         project.lock(WIDGETS, "");

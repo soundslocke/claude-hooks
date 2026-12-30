@@ -73,15 +73,20 @@ pub fn unpatched(project: &Path, roots: &HashMap<String, PathBuf>) -> Vec<String
         if EXEMPT.contains(&package.as_str()) {
             continue;
         }
-        // composer-patches drops a patch whose content repeats an earlier one.
+        // composer-patches drops a patch that repeats the URL or the content of an
+        // earlier one.
         let mut seen = HashSet::new();
         let applied: Vec<&Value> = patches
             .as_array()
             .into_iter()
             .flatten()
             .filter(|patch| {
-                let hash = patch.get("sha256").and_then(Value::as_str);
-                hash.is_none_or(|hash| seen.insert(hash))
+                let keys = ["url", "sha256"].map(|key| patch.get(key).and_then(Value::as_str));
+                let new = !keys.iter().flatten().any(|key| seen.contains(key));
+                if new {
+                    seen.extend(keys.into_iter().flatten());
+                }
+                new
             })
             .collect();
         let mut files = Files::new();
