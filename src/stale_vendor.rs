@@ -93,7 +93,8 @@ pub fn check(payload: &Payload) -> Option<String> {
             };
             if let Some(args) = composer_args(&run) {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
-                    installs = Some(!args.contains(&"--no-dev"));
+                    let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
+                    installs = Some(!no_dev);
                 }
             }
             // From the program as written, which holds its directory.
@@ -550,8 +551,12 @@ mod tests {
         for command in [install, &format!("php artisan migrate && {install}")] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
-        let without = "composer install --no-dev && php artisan migrate";
-        assert!(bash_in(&project.app(), without).is_none());
+        for command in [
+            "composer install --no-dev && php artisan migrate",
+            "COMPOSER_NO_DEV=1 composer install && php artisan migrate",
+        ] {
+            assert!(bash_in(&project.app(), command).is_none(), "{command}");
+        }
 
         // Without installed.json an install reinstalls every package.
         project.patched(&[patch], "top\na\nloop\nz\n");
