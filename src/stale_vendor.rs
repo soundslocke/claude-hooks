@@ -93,9 +93,7 @@ pub fn check(payload: &Payload) -> Option<String> {
             };
             if let Some(args) = composer_args(&run) {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
-                    // The variable may also be exported earlier on the line.
-                    let no_dev =
-                        args.contains(&"--no-dev") || payload.command.contains("COMPOSER_NO_DEV=");
+                    let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
                     installs = Some(!no_dev);
                 }
             }
@@ -550,12 +548,16 @@ mod tests {
         assert!(bash_in(&project.app(), "php artisan migrate").is_none());
         // This install adds it, but skips the package it should patch.
         let install = "composer install && vendor/bin/pest";
-        for command in [install, &format!("php artisan migrate && {install}")] {
+        for command in [
+            install,
+            &format!("php artisan migrate && {install}"),
+            &format!("COMPOSER_NO_DEV=0 {install}"),
+        ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
         for command in [
             "composer install --no-dev && php artisan migrate",
-            "export COMPOSER_NO_DEV=1; composer install && php artisan migrate",
+            "COMPOSER_NO_DEV=1 composer install && php artisan migrate",
         ] {
             assert!(bash_in(&project.app(), command).is_none(), "{command}");
         }
