@@ -93,7 +93,9 @@ pub fn check(payload: &Payload) -> Option<String> {
             };
             if let Some(args) = composer_args(&run) {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
-                    let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
+                    // The variable may also be exported earlier on the line.
+                    let no_dev =
+                        args.contains(&"--no-dev") || payload.command.contains("COMPOSER_NO_DEV=");
                     installs = Some(!no_dev);
                 }
             }
@@ -553,7 +555,7 @@ mod tests {
         }
         for command in [
             "composer install --no-dev && php artisan migrate",
-            "COMPOSER_NO_DEV=1 composer install && php artisan migrate",
+            "export COMPOSER_NO_DEV=1; composer install && php artisan migrate",
         ] {
             assert!(bash_in(&project.app(), command).is_none(), "{command}");
         }
