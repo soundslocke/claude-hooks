@@ -77,8 +77,9 @@ pub fn check(payload: &Payload) -> Option<String> {
         return None;
     }
 
-    // Set once the line installs or updates, to whether that covers dev packages.
-    let mut installs: Option<bool> = None;
+    // The projects the line has installed or updated so far, and whether that
+    // covers dev packages.
+    let mut installs: HashMap<PathBuf, bool> = HashMap::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     // Looked for first, since a `bash -c` string comes after the line it is in.
     let repatches = scripts
@@ -94,7 +95,7 @@ pub fn check(payload: &Payload) -> Option<String> {
             if let Some(args) = composer_args(&run) {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
                     let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
-                    installs = Some(!no_dev);
+                    installs.extend(project_of(&working_dir(args, dir)).map(|p| (p, !no_dev)));
                 }
             }
             // From the program as written, which holds its directory.
@@ -105,7 +106,8 @@ pub fn check(payload: &Payload) -> Option<String> {
             if repatches {
                 return Some(DENY_CHAINED.to_string());
             }
-            let Some((drifted, current)) = drift(&project, installs) else {
+            let install = installs.get(&project).copied();
+            let Some((drifted, current)) = drift(&project, install) else {
                 continue;
             };
             // An install patches the packages it changes, so only the others
@@ -113,7 +115,7 @@ pub fn check(payload: &Payload) -> Option<String> {
             // is not excused: it gets the old edition of a patch that was
             // edited and not relocked.
             let missing = unpatched(&project, &current);
-            let drifted = if installs.is_some() {
+            let drifted = if install.is_some() {
                 Vec::new()
             } else {
                 drifted
@@ -146,6 +148,17 @@ fn composer_args<'a>(run: &Launch<'a>) -> Option<&'a [&'a str]> {
     }
     let end = args.iter().position(|a| *a == "exec");
     matches!(name, "composer" | "composer.phar").then(|| &args[..end.unwrap_or(args.len())])
+}
+
+/// The directory that Composer, run in `dir` with `args`, works in.
+fn working_dir(args: &[&str], dir: &Path) -> PathBuf {
+    let named = args.iter().enumerate().find_map(|(i, arg)| match *arg {
+        "-d" | "--working-dir" => args.get(i + 1).copied(),
+        _ => arg
+            .strip_prefix("--working-dir=")
+            .or_else(|| arg.strip_prefix("-d")),
+    });
+    named.map_or_else(|| dir.to_path_buf(), |path| locate(path, dir))
 }
 
 /// Where a test or migration run finds its project: the directory of the
@@ -430,6 +443,7 @@ mod tests {
             "./artisan test; composer install",
             "composer exec pest",
             "composer exec pest -- --filter update",
+            "(cd .. && composer install) && php artisan test",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
@@ -438,6 +452,8 @@ mod tests {
             "git diff composer.lock",
             "cat test.php",
             "composer install && php artisan test",
+            "cd .. && composer install -d app && cd app && php artisan test",
+            "cd .. && composer --working-dir=app install && php app/artisan test",
             "composer show phpunit/phpunit",
             "rg -n phpunit composer.json",
             "git commit -m 'Run pest in CI'",
