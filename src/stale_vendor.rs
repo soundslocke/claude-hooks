@@ -95,8 +95,9 @@ pub fn check(payload: &Payload) -> Option<String> {
     // The installs and updates on the line so far: the directory of each, if it is
     // known, and whether it covers dev packages.
     let mut installs: Vec<(Option<PathBuf>, bool)> = Vec::new();
-    // What git commands on the line may have changed so far.
-    let mut moved: Vec<PathBuf> = Vec::new();
+    // What git commands on the line may have changed so far, each with the
+    // repository it is in.
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     let repatches = scripts
         .iter()
@@ -105,7 +106,10 @@ pub fn check(payload: &Payload) -> Option<String> {
     for (command, dir) in in_order(&scripts) {
         let words = plain(command);
         if let Some(git) = git(&words, dir) {
-            moved.extend(changed(&git));
+            if let Some(repository) = repository_of(&git.dir) {
+                let paths = changed(&git, &repository).into_iter();
+                moved.extend(paths.map(|path| (repository.clone(), path)));
+            }
         }
         let Some(run) = launch(&words) else {
             continue;
@@ -134,8 +138,9 @@ pub fn check(payload: &Payload) -> Option<String> {
         if repatches {
             return Some(DENY_CHAINED.to_string());
         }
-        let judged_by = |path: &PathBuf| {
-            repository_of(path) == repository_of(&project)
+        let repository = repository_of(&project);
+        let judged_by = |(changed, path): &(PathBuf, PathBuf)| {
+            repository.as_ref() == Some(changed)
                 && LOCKS
                     .iter()
                     .any(|lock| project.join(lock).starts_with(path))
@@ -172,9 +177,9 @@ pub fn check(payload: &Payload) -> Option<String> {
     None
 }
 
-/// What `git` may change in a checkout: all of the repository, or the paths that a
-/// `git checkout` of files names.
-fn changed(git: &Git) -> Vec<PathBuf> {
+/// What `git` may change in the checkout of `repository`: all of it, or the paths
+/// that a `git checkout` of files names.
+fn changed(git: &Git, repository: &Path) -> Vec<PathBuf> {
     let modes = ["--hard", "--keep", "--merge"];
     let restored = match git.subcommand {
         "pull" | "merge" | "rebase" => Vec::new(),
@@ -182,20 +187,20 @@ fn changed(git: &Git) -> Vec<PathBuf> {
         "checkout" | "switch" => match created(git) {
             // The new branch starts where the checkout already is.
             Some(branch) if branch.start_point.is_none() => return Vec::new(),
-            None if git.subcommand == "checkout" => restored(git),
+            None if git.subcommand == "checkout" => restored(git, repository),
             _ => Vec::new(),
         },
         _ => return Vec::new(),
     };
     if restored.is_empty() {
-        return repository_of(&git.dir).into_iter().collect();
+        return vec![repository.to_path_buf()];
     }
     restored
 }
 
 /// The paths that a `git checkout` names, past any symlinks. None if it names only
 /// a branch or a commit.
-fn restored(git: &Git) -> Vec<PathBuf> {
+fn restored(git: &Git, repository: &Path) -> Vec<PathBuf> {
     let dashes = git.args.iter().position(|a| *a == "--");
     let names = match dashes {
         Some(at) => git.args[at + 1..].to_vec(),
@@ -213,10 +218,10 @@ fn restored(git: &Git) -> Vec<PathBuf> {
         .into_iter()
         .enumerate()
         .filter(|(i, name)| *i > 0 || dashes.is_some() || is_path(name))
-        .filter_map(|(_, name)| {
+        .map(|(_, name)| {
             // `:/` is the top of the repository.
             if name.starts_with(':') {
-                return repository_of(&git.dir);
+                return repository.to_path_buf();
             }
             // A pattern may match anything in the directory it starts in.
             let plain = match name.find(['*', '?', '[', '{']) {
@@ -224,7 +229,7 @@ fn restored(git: &Git) -> Vec<PathBuf> {
                 None => name,
             };
             let path = locate(plain, &git.dir);
-            Some(path.canonicalize().unwrap_or(path))
+            path.canonicalize().unwrap_or(path)
         })
         .collect()
 }
@@ -343,12 +348,12 @@ fn repository_of(base: &Path) -> Option<PathBuf> {
     holder_of(".git", base)
 }
 
-/// The nearest directory at or above `base` holding `file`, past any symlinks. A
-/// relative one holds a variable, so where it is cannot be told.
+/// The nearest directory at or above `base` holding `file`, past any symlinks. None
+/// if `base` is not there: it holds a variable, or the line has yet to make it, as
+/// `git worktree add` does.
 fn holder_of(file: &str, base: &Path) -> Option<PathBuf> {
-    let real = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let real = base.canonicalize().ok().filter(|_| base.is_absolute())?;
     real.ancestors()
-        .filter(|dir| dir.is_absolute())
         .find(|dir| dir.join(file).exists())
         .map(Path::to_path_buf)
 }
@@ -612,6 +617,8 @@ mod tests {
         create_dir_all(project.app().join("tests")).unwrap();
         assert!(bash_in(&project.app().join("tests"), "php ../artisan test").is_some());
         assert!(bash_in(&project.0, "php artisan test").is_none());
+        let line = "git worktree add app/x && cd app/x && vendor/bin/pest";
+        assert!(bash_in(&project.0, line).is_none());
         symlink(project.app(), project.0.join("link")).unwrap();
         let line = "composer install -d link && php app/artisan test";
         assert!(bash_in(&project.0, line).is_none());
