@@ -148,15 +148,17 @@ fn parse(text: &str, depth: usize) -> Vec<Change> {
             let Some(hunk) = changes.last_mut().and_then(|c| c.hunks.last_mut()) else {
                 break;
             };
-            let (mark, rest) = line.split_at(usize::from(!line.is_empty()));
-            if mark == "\\" {
+            let mut rest = line.chars();
+            let mark = rest.next();
+            let rest = rest.as_str();
+            if mark == Some('\\') {
                 continue;
             }
-            if mark != "+" {
+            if mark != Some('+') {
                 hunk.before.push(rest.to_string());
                 before = usize::saturating_sub(before, 1);
             }
-            if mark != "-" {
+            if mark != Some('-') {
                 hunk.after.push(rest.to_string());
                 after = usize::saturating_sub(after, 1);
             }
