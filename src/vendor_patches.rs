@@ -140,8 +140,13 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
         } else if let Some(path) = line.strip_prefix("--- ") {
             from = target(path, depth);
         } else if let Some(path) = line.strip_prefix("+++ ") {
+            // Of `W.php` and `W.php.orig`, `git apply` changes the first.
+            let paths = [from.take(), target(path, depth)];
             changes.push(Change {
-                path: target(path, depth).or(from.take())?,
+                path: paths
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|p| p.as_os_str().len())?,
                 hunks: Vec::new(),
             });
         } else if let Some((start, old, new)) = hunk_header(line) {
