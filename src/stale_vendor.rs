@@ -218,10 +218,11 @@ fn denial(project: &Path, missing: Vec<String>, drifted: Vec<String>) -> String 
 }
 
 /// How vendor/ differs from the lock, and the directories of the packages that do
-/// not, by name. The latter is empty unless composer-patches is meant to be among
-/// them, since removing the plugin leaves patches.lock.json behind. `dev` is
-/// whether an install about to run covers dev packages, or None to go by the last
-/// one. None when the lock cannot be read or installed.json is not valid.
+/// not, by name in lowercase, as patches.lock.json has it. The latter is empty
+/// unless composer-patches is meant to be among them, since removing the plugin
+/// leaves patches.lock.json behind. `dev` is whether an install about to run
+/// covers dev packages, or None to go by the last one. None when the lock cannot
+/// be read or installed.json is not valid.
 fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<String>, HashMap<String, PathBuf>)> {
     let lock: Value = from_slice(&read(project.join("composer.lock")).ok()?).ok()?;
     let Ok(bytes) = read(project.join("vendor/composer/installed.json")) else {
@@ -270,7 +271,7 @@ fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<String>, HashMap<Stri
                     "{name}: locked {wanted} at a different commit than installed"
                 )),
                 Some(got) => {
-                    current.extend(directory(project, got).map(|dir| (name.to_string(), dir)));
+                    current.extend(directory(project, got).map(|dir| (name.to_lowercase(), dir)));
                 }
             }
         }
@@ -550,12 +551,16 @@ mod tests {
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
         assert!(bash_in(&project.app(), install).is_none());
 
-        // An installer plugin put the package outside vendor/.
+        // An installer plugin put the package outside vendor/, and its author
+        // spells it with a capital.
         project.patched(&[patch], "top\na\nloop\nz\n");
         let app = project.app();
         rename(app.join("vendor/acme/widgets"), app.join("widgets")).unwrap();
-        let moved = WIDGETS.replace("../acme/widgets", "../../widgets");
+        let moved = WIDGETS
+            .replace("../acme/widgets", "../../widgets")
+            .replace("acme/widgets", "Acme/widgets");
         let packages = format!("{moved}, {}", package(PATCHER, "2.0.0", "bbb"));
+        project.lock(&packages, "");
         project.installed(&packages, true);
         let reason = bash_in(&app, "vendor/bin/pest").unwrap();
         assert!(reason.contains("acme/widgets: 0.patch"));
