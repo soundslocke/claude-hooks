@@ -15,7 +15,9 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::read;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
@@ -209,8 +211,8 @@ fn decode(bytes: &[u8]) -> String {
 
 /// The path whose bytes `decode` made `text` of.
 fn encode(text: &str) -> PathBuf {
-    let bytes: Vec<u8> = text.chars().filter_map(|c| u8::try_from(c).ok()).collect();
-    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    let bytes = text.chars().filter_map(|c| u8::try_from(c).ok()).collect();
+    PathBuf::from(OsString::from_vec(bytes))
 }
 
 /// The lines of `text`, which keep any carriage return. A patch may be there
