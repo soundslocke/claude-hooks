@@ -86,6 +86,11 @@ pub fn git<'a>(words: &'a [&'a str], dir: &Path) -> Option<Git<'a>> {
     })
 }
 
+/// Whether `git` only creates a branch where the checkout already is.
+pub fn stays(git: &Git) -> bool {
+    created(git).is_some_and(|created| created.start_point.is_none())
+}
+
 /// What the guard needs to know about the repository a command runs in.
 struct Repo {
     remotes: HashSet<String>,

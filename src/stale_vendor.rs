@@ -6,7 +6,8 @@
 //! it before the run starts. So does looking for the project's Composer patches,
 //! which an install leaves out of a package it has no reason to touch. The command
 //! that restores them succeeds even when it fails, so it may not share a line with
-//! the run.
+//! the run. Nor may a git command before it that changes the checkout, since the
+//! files are compared as they are before the line starts.
 //!
 //! The project is the nearest directory holding composer.lock, looking up from
 //! where the run starts or from the `artisan` it names. A missing
@@ -20,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
+use crate::branch_upstream::{git, stays, Git};
 use crate::payload::Payload;
 use crate::script::{is_partial, launch, locate, plain, scripts, takes_next, Launch};
 use crate::shell::{basename, unversioned, Command};
@@ -35,6 +37,9 @@ const PATCHER: &str = "cweagans/composer-patches";
 /// Short names of composer-patches' `patches-relock` and `patches-repatch`.
 const PATCH_ALIASES: &[&str] = &["prl", "prp"];
 
+/// The files that a run is judged by.
+const LOCKS: &[&str] = &["composer.lock", "patches.lock.json"];
+
 const DENY: &str = "DENIED: vendor/ is out of sync with composer.lock.";
 const DENY_UNPATCHED: &str = "DENIED: vendor/ lacks patches this project applies to its packages.";
 
@@ -44,6 +49,16 @@ const DENY_CHAINED: &str =
 Run them as two commands, the patch command first. `composer patches-repatch`
 exits 0 even when it fails, so `&&` does not stop the run after it. As a command
 of its own, that run is checked against what the patch command left in vendor/.";
+
+const DENY_MOVED: &str =
+    "DENIED: a test or migration run after a git command that changes the checkout, on
+one line.
+
+Run them as separate commands, the git command first. A pull, merge or checkout can
+bring in another composer.lock or a new patch, which vendor/ does not have yet.
+This guard looks at the files before the line starts, so it cannot see that. As a
+command of its own, the run is checked against the new files. If vendor/ is behind
+them, the denial then says what to run.";
 
 const ADVICE: &str = "Run `composer install` in that directory first. It installs exactly what the
 lock pins and changes no dependency. A merge, pull or checkout that changes
@@ -80,6 +95,8 @@ pub fn check(payload: &Payload) -> Option<String> {
     // The installs and updates on the line so far: the directory of each, if it is
     // known, and whether it covers dev packages.
     let mut installs: Vec<(Option<PathBuf>, bool)> = Vec::new();
+    // The repositories whose checkout the line has changed so far.
+    let mut moved: Vec<PathBuf> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     // Looked for first, since a `bash -c` string comes after the line it is in.
     let repatches = scripts
@@ -89,6 +106,9 @@ pub fn check(payload: &Payload) -> Option<String> {
     for script in scripts {
         for (command, dir) in script.commands.iter().zip(&script.dirs) {
             let words = plain(command);
+            if let Some(git) = git(&words, dir).filter(moves) {
+                moved.extend(repository_of(&git.dir));
+            }
             let Some(run) = launch(&words) else {
                 continue;
             };
@@ -115,6 +135,9 @@ pub fn check(payload: &Payload) -> Option<String> {
             };
             if repatches {
                 return Some(DENY_CHAINED.to_string());
+            }
+            if repository_of(&project).is_some_and(|repository| moved.contains(&repository)) {
+                return Some(DENY_MOVED.to_string());
             }
             // One in a directory only known at runtime may be for this project.
             let install = installs
@@ -144,6 +167,22 @@ pub fn check(payload: &Payload) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether `git` can bring in another composer.lock or other patches.
+fn moves(git: &Git) -> bool {
+    let paths = git.args.iter().position(|a| *a == "--");
+    match git.subcommand {
+        "pull" | "merge" | "rebase" => true,
+        "reset" => ["--hard", "--keep", "--merge"]
+            .iter()
+            .any(|mode| git.args.contains(mode)),
+        "checkout" | "switch" => match paths {
+            Some(at) => git.args[at..].iter().any(|p| LOCKS.contains(&basename(p))),
+            None => !stays(git),
+        },
+        _ => false,
+    }
 }
 
 /// Whether `command` is one that composer-patches adds to Composer.
@@ -252,13 +291,21 @@ fn locked<'a>(lock: &'a Value, dev: bool) -> impl Iterator<Item = (&'a str, &'a 
         .filter_map(|package| Some((package.get("name")?.as_str()?, package)))
 }
 
-/// The nearest directory at or above `base` holding composer.lock, past any
-/// symlinks. A relative one holds a variable, so where it is cannot be told.
 fn project_of(base: &Path) -> Option<PathBuf> {
+    holder_of("composer.lock", base)
+}
+
+fn repository_of(base: &Path) -> Option<PathBuf> {
+    holder_of(".git", base)
+}
+
+/// The nearest directory at or above `base` holding `file`, past any symlinks. A
+/// relative one holds a variable, so where it is cannot be told.
+fn holder_of(file: &str, base: &Path) -> Option<PathBuf> {
     let real = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
     real.ancestors()
         .filter(|dir| dir.is_absolute())
-        .find(|dir| dir.join("composer.lock").is_file())
+        .find(|dir| dir.join(file).exists())
         .map(Path::to_path_buf)
 }
 
@@ -652,6 +699,34 @@ mod tests {
             "composer patches-repatch",
             "vendor/bin/pest",
             "composer exec pest -- --filter patches-list",
+        ] {
+            assert!(bash_in(&project.app(), command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn denies_a_test_run_after_a_change_of_checkout() {
+        let project = Project::new("moved");
+        let widgets = package("acme/widgets", "v2.0.0", "aaa");
+        project.lock(&widgets, "");
+        project.installed(&widgets, true);
+        create_dir_all(project.0.join(".git")).unwrap();
+        create_dir_all(project.0.join("other/.git")).unwrap();
+        for command in [
+            "git pull && php artisan migrate",
+            "git checkout main && composer install && vendor/bin/pest",
+            "git checkout -b fix origin/main && vendor/bin/pest",
+            "git checkout main -- composer.lock && vendor/bin/pest",
+            "git -C .. reset --hard origin/main; vendor/bin/pest",
+        ] {
+            assert!(bash_in(&project.app(), command).is_some(), "{command}");
+        }
+        for command in [
+            "vendor/bin/pest && git checkout main",
+            "git checkout -b fix && vendor/bin/pest",
+            "git checkout main -- src/W.php && vendor/bin/pest",
+            "git reset HEAD~1 && vendor/bin/pest",
+            "git -C ../other pull && vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_none(), "{command}");
         }
