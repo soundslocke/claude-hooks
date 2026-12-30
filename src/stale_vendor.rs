@@ -688,6 +688,13 @@ mod tests {
             assert!(run.is_none(), "{headers}");
         }
 
+        // Only a file mode makes it a symlink, not a line of code in the header.
+        project.patched(
+            &["@@ -1,2 +1,2 @@ timeout: 120000\n-loop\n+stop\n z\n"],
+            "loop\nz\n",
+        );
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+
         // GNU patch may apply it where its context differs.
         project.patched(&[hunk], "loop\nz\n");
         let lock = project.app().join("patches.lock.json");

@@ -22,8 +22,10 @@ use serde_json::{from_slice, Value};
 /// Starts of header lines that `parse` gives up on. Git quotes a file name that
 /// is not plain ASCII, and escapes it.
 const UNREADABLE: &[&str] = &["rename from ", "copy from ", "--- \"", "+++ \""];
-/// What the headers of a patch to a symlink end in, its file mode.
+/// What the headers of a patch to a symlink end in, its file mode, and how they
+/// start. A hunk header or a commit message may end in that number too.
 const SYMLINK: &str = " 120000";
+const MODES: &[&str] = &["index ", "old mode", "new mode", "new file", "deleted file"];
 
 /// The lines of one hunk before and after it is applied.
 #[derive(Default)]
@@ -205,7 +207,8 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
                 after = usize::saturating_sub(after, 1);
             }
             hunk.at_end = matches!(mark, Some('+' | '-'));
-        } else if UNREADABLE.iter().any(|start| line.starts_with(start)) || line.ends_with(SYMLINK)
+        } else if UNREADABLE.iter().any(|start| line.starts_with(start))
+            || (line.ends_with(SYMLINK) && MODES.iter().any(|start| line.starts_with(start)))
         {
             return None;
         } else if let Some(path) = line.strip_prefix("--- ") {
