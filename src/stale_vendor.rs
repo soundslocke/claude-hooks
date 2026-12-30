@@ -60,9 +60,12 @@ package. Code that relies on the patch then fails, or hangs if the patch fixes a
 loop.
 
 If a patch file was edited and patches.lock.json was not updated since, run
-`composer patches-relock` before it, or the old edition is applied again. If
-Composer does not know these commands, run `composer install` first: it installs
-the plugin that adds them.";
+`composer patches-relock` before it, or the old edition is applied again. If the
+patch was written for a newer version of its package, run
+`composer update <package>` instead, also as a command of its own: a repatch puts
+back the locked version, which the patch does not fit. If Composer does not know
+the `patches-` commands, run `composer install` first: it installs the plugin
+that adds them.";
 
 pub fn check(payload: &Payload) -> Option<String> {
     let command = &payload.command;
