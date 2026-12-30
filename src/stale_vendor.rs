@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{from_slice, Value};
 
 use crate::payload::Payload;
-use crate::script::{launch, locate, plain, scripts};
+use crate::script::{launch, locate, plain, scripts, Launch};
 use crate::shell::{basename, unversioned, Command};
 use crate::vendor_patches::unpatched;
 
@@ -92,11 +92,11 @@ pub fn check(payload: &Payload) -> Option<String> {
             let Some(run) = launch(&words) else {
                 continue;
             };
-            if run.name == "composer" {
-                if run.args.iter().any(|a| INSTALLS.contains(a)) {
-                    installs = Some(!run.args.contains(&"--no-dev"));
+            if let Some(args) = composer_args(&run) {
+                if args.iter().any(|a| INSTALLS.contains(a)) {
+                    installs = Some(!args.contains(&"--no-dev"));
                 }
-                let named = run.args.iter().skip_while(|a| **a != "reinstall");
+                let named = args.iter().skip_while(|a| **a != "reinstall");
                 reinstalled.extend(named.map(|a| a.to_string()));
             }
             if run.name == "rm" {
@@ -146,10 +146,22 @@ pub fn check(payload: &Payload) -> Option<String> {
 
 /// Whether `command` is one that composer-patches adds to Composer.
 fn is_patch_command(command: &Command) -> bool {
-    launch(&plain(command)).is_some_and(|run| {
-        run.name == "composer"
-            && (run.args.iter()).any(|a| a.starts_with("patches-") || PATCH_ALIASES.contains(a))
-    })
+    launch(&plain(command))
+        .and_then(|run| composer_args(&run))
+        .is_some_and(|args| {
+            args.iter()
+                .any(|a| a.starts_with("patches-") || PATCH_ALIASES.contains(a))
+        })
+}
+
+/// The arguments of `run` if it is Composer, which `php` may start.
+fn composer_args<'a>(run: &Launch<'a>) -> Option<&'a [&'a str]> {
+    let (mut name, mut args) = (run.name, run.args);
+    if unversioned(name) == "php" {
+        let (program, rest) = past_options(args).split_first()?;
+        (name, args) = (basename(program), rest);
+    }
+    matches!(name, "composer" | "composer.phar").then_some(args)
 }
 
 /// Where a test or migration run finds its project: the directory of the
@@ -576,6 +588,7 @@ mod tests {
             "composer run patches-sync && php artisan test",
             "composer prp; vendor/bin/pest",
             "bash -c 'composer patches-repatch' && vendor/bin/pest",
+            "php -d memory_limit=-1 composer.phar patches-repatch && vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
