@@ -224,19 +224,19 @@ fn is_set_upstream_flag(arg: &str) -> bool {
 }
 
 /// A branch a command creates.
-pub struct Created<'a> {
+struct Created<'a> {
     name: &'a str,
     /// The command up to the name, such as `checkout -b `.
     creates: String,
     /// The path `worktree add` takes before the start point.
     path: Option<&'a str>,
-    pub start_point: Option<&'a str>,
+    start_point: Option<&'a str>,
     no_track: bool,
 }
 
 /// checkout -b / switch -c / worktree add -b / branch <name>, each with an
 /// optional start point.
-pub fn created<'a>(git: &Git<'a>) -> Option<Created<'a>> {
+fn created<'a>(git: &Git<'a>) -> Option<Created<'a>> {
     let flags: &[&str] = match git.subcommand {
         "checkout" | "worktree" => &["-b", "-B"],
         "switch" => &["-c", "-C", "--create", "--force-create"],

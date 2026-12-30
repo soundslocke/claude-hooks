@@ -6,8 +6,8 @@
 //! it before the run starts. So does looking for the project's Composer patches,
 //! which an install leaves out of a package it has no reason to touch. The command
 //! that restores them succeeds even when it fails, so it may not share a line with
-//! the run. Nor may a git command before it that changes the checkout, since the
-//! files are compared as they are before the line starts.
+//! the run. Nor may a `git pull`, `merge` or `rebase` before it, since the files are
+//! compared as they are before the line starts.
 //!
 //! The project is the nearest directory holding composer.lock, looking up from
 //! where the run starts or from the `artisan` it names. A missing
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
-use crate::branch_upstream::{created, git, Git};
+use crate::branch_upstream::git;
 use crate::payload::Payload;
 use crate::script::{in_order, is_partial, launch, locate, plain, scripts, takes_next, Launch};
 use crate::shell::{basename, unversioned, Command};
@@ -37,8 +37,9 @@ const PATCHER: &str = "cweagans/composer-patches";
 /// Short names of composer-patches' `patches-relock` and `patches-repatch`.
 const PATCH_ALIASES: &[&str] = &["prl", "prp"];
 
-/// The files that a run is judged by.
-const LOCKS: &[&str] = &["composer.lock", "patches.lock.json"];
+/// Git subcommands that bring in new commits, and with them another composer.lock or
+/// new patches.
+const PULLS: &[&str] = &["pull", "merge", "rebase"];
 
 const DENY: &str = "DENIED: vendor/ is out of sync with composer.lock.";
 const DENY_UNPATCHED: &str = "DENIED: vendor/ lacks patches this project applies to its packages.";
@@ -50,15 +51,14 @@ Run them as two commands, the patch command first. `composer patches-repatch`
 exits 0 even when it fails, so `&&` does not stop the run after it. As a command
 of its own, that run is checked against what the patch command left in vendor/.";
 
-const DENY_MOVED: &str =
-    "DENIED: a test or migration run after a git command that changes the checkout, on
-one line.
+const DENY_PULLED: &str =
+    "DENIED: a test or migration run after a git pull, merge or rebase on one line.
 
-Run them as separate commands, the git command first. A pull, merge or checkout can
-bring in another composer.lock or a new patch, which vendor/ does not have yet.
-This guard looks at the files before the line starts, so it cannot see that. As a
-command of its own, the run is checked against the new files. If vendor/ is behind
-them, the denial then says what to run.";
+Run them as separate commands, the git command first. It can bring in another
+composer.lock or a new patch, which vendor/ does not have yet. This guard looks at
+the files before the line starts, so it cannot see that. As a command of its own,
+the run is checked against the new files. If vendor/ is behind them, the denial
+then says what to run.";
 
 const ADVICE: &str = "Run `composer install` in that directory first. It installs exactly what the
 lock pins and changes no dependency. A merge, pull or checkout that changes
@@ -95,9 +95,8 @@ pub fn check(payload: &Payload) -> Option<String> {
     // The installs and updates on the line so far: the directory of each, if it is
     // known, and whether it covers dev packages.
     let mut installs: Vec<(Option<PathBuf>, bool)> = Vec::new();
-    // What git commands on the line may have changed so far, each with the
-    // repository it is in.
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // The repositories the line has pulled into so far.
+    let mut pulled: Vec<PathBuf> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     let repatches = scripts
         .iter()
@@ -105,11 +104,8 @@ pub fn check(payload: &Payload) -> Option<String> {
         .any(is_patch_command);
     for (command, dir) in in_order(&scripts) {
         let words = plain(command);
-        if let Some(git) = git(&words, dir) {
-            if let Some(repository) = repository_of(&git.dir) {
-                let paths = changed(&git, &repository).into_iter();
-                moved.extend(paths.map(|path| (repository.clone(), path)));
-            }
+        if let Some(git) = git(&words, dir).filter(|git| PULLS.contains(&git.subcommand)) {
+            pulled.extend(repository_of(&git.dir));
         }
         let Some(run) = launch(&words) else {
             continue;
@@ -138,15 +134,8 @@ pub fn check(payload: &Payload) -> Option<String> {
         if repatches {
             return Some(DENY_CHAINED.to_string());
         }
-        let repository = repository_of(&project);
-        let judged_by = |(changed, path): &(PathBuf, PathBuf)| {
-            repository.as_ref() == Some(changed)
-                && LOCKS
-                    .iter()
-                    .any(|lock| project.join(lock).starts_with(path))
-        };
-        if moved.iter().any(judged_by) {
-            return Some(DENY_MOVED.to_string());
+        if repository_of(&project).is_some_and(|repository| pulled.contains(&repository)) {
+            return Some(DENY_PULLED.to_string());
         }
         // One in a directory only known at runtime may be for this project.
         let install = installs
@@ -175,68 +164,6 @@ pub fn check(payload: &Payload) -> Option<String> {
         }
     }
     None
-}
-
-/// What `git` may change in the checkout of `repository`: all of it, or the paths
-/// that a `git checkout` of files names.
-fn changed(git: &Git, repository: &Path) -> Vec<PathBuf> {
-    let modes = ["--hard", "--keep", "--merge"];
-    let restored = match git.subcommand {
-        "pull" | "merge" | "rebase" => Vec::new(),
-        "reset" if modes.iter().any(|mode| git.args.contains(mode)) => Vec::new(),
-        "checkout" | "switch" => match created(git) {
-            // The new branch starts where the checkout already is.
-            Some(branch) if branch.start_point.is_none() => return Vec::new(),
-            None if git.subcommand == "checkout" => restored(git, repository),
-            _ => Vec::new(),
-        },
-        _ => return Vec::new(),
-    };
-    if restored.is_empty() {
-        return vec![repository.to_path_buf()];
-    }
-    restored
-}
-
-/// The paths that a `git checkout` names, past any symlinks. None if it names only
-/// a branch or a commit.
-fn restored(git: &Git, repository: &Path) -> Vec<PathBuf> {
-    let dashes = git.args.iter().position(|a| *a == "--");
-    let names = match dashes {
-        Some(at) => git.args[at + 1..].to_vec(),
-        None => git
-            .args
-            .iter()
-            .copied()
-            .filter(|a| !a.starts_with('-'))
-            .collect(),
-    };
-    // Without `--`, a lone name is a branch or a commit unless it is a file or can
-    // only be a path. A directory gives way to a branch of the same name.
-    if let (None, [name]) = (dashes, names.as_slice()) {
-        if !name.ends_with(['/', '.']) && !locate(name, &git.dir).is_file() {
-            return Vec::new();
-        }
-    }
-    // The first of several may be the commit to take the files from. As a path that
-    // is not there, it does no harm. It is empty if a substitution names it.
-    names
-        .into_iter()
-        .filter(|name| dashes.is_some() || !name.is_empty())
-        .map(|name| {
-            // `:/` is the top of the repository.
-            if name.starts_with(':') {
-                return repository.to_path_buf();
-            }
-            // A pattern may match anything in the directory it starts in.
-            let plain = match name.find(['*', '?', '[', '{']) {
-                Some(at) => &name[..name[..at].rfind('/').map_or(0, |slash| slash + 1)],
-                None => name,
-            };
-            let path = locate(plain, &git.dir);
-            path.canonicalize().unwrap_or(path)
-        })
-        .collect()
 }
 
 /// Whether `command` is one that composer-patches adds to Composer.
@@ -762,34 +689,24 @@ mod tests {
     }
 
     #[test]
-    fn denies_a_test_run_after_a_change_of_checkout() {
-        let project = Project::new("moved");
+    fn denies_a_test_run_after_a_pull() {
+        let project = Project::new("pulled");
         let widgets = package("acme/widgets", "v2.0.0", "aaa");
         project.lock(&widgets, "");
         project.installed(&widgets, true);
         create_dir_all(project.0.join(".git")).unwrap();
         create_dir_all(project.0.join("other/.git")).unwrap();
-        create_dir_all(project.app().join("docs")).unwrap();
         for command in [
-            "git pull && php artisan migrate",
-            "git checkout main && composer install && vendor/bin/pest",
-            "git checkout -b fix origin/main && vendor/bin/pest",
-            "git checkout main composer.lock && vendor/bin/pest",
-            "git checkout main -- . && vendor/bin/pest",
-            "git checkout main -- composer.* && vendor/bin/pest",
-            "git switch docs && vendor/bin/pest",
-            "git checkout docs && vendor/bin/pest",
-            "cd docs && git checkout $(git merge-base HEAD main) && ../vendor/bin/pest",
-            "git -C .. reset --hard origin/main; vendor/bin/pest",
+            "git pull && composer install && php artisan migrate",
+            "git fetch && git merge origin/main && vendor/bin/pest",
+            "git -C .. rebase main; vendor/bin/pest",
+            "bash -c 'git pull' && vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
         for command in [
-            "vendor/bin/pest && git checkout main",
-            "git checkout -b fix && vendor/bin/pest",
-            "git checkout main src/W.php && vendor/bin/pest",
-            "git checkout docs/ && vendor/bin/pest",
-            "git reset HEAD~1 && vendor/bin/pest",
+            "vendor/bin/pest && git pull",
+            "git fetch && vendor/bin/pest",
             "git -C ../other pull && vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_none(), "{command}");
