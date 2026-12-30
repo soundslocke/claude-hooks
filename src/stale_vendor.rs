@@ -698,18 +698,20 @@ mod tests {
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
         for headers in [
             "--- \"a/src/Caf\\303\\251.php\"\n+++ \"b/src/Caf\\303\\251.php\"\n",
-            "index 1..2 120000\n--- a/src/W.php\n+++ b/src/W.php\n",
+            "diff --git a/src/W.php b/src/W.php\nindex 1..2 120000\n\
+             --- a/src/W.php\n+++ b/src/W.php\n",
         ] {
             write(project.app().join("0.patch"), format!("{headers}{hunk}")).unwrap();
             let run = bash_in(&project.app(), "vendor/bin/pest");
             assert!(run.is_none(), "{headers}");
         }
 
-        // Only a file mode makes it a symlink, not a line of code in the header.
-        project.patched(
-            &["@@ -1,2 +1,2 @@ timeout: 120000\n-loop\n+stop\n z\n"],
-            "loop\nz\n",
-        );
+        // Only git's own headers count, not a commit message or the line of code
+        // in a hunk header.
+        let patch = "copy from upstream, with a timeout of 120000\n\n\
+                     diff --git a/src/W.php b/src/W.php\n--- a/src/W.php\n+++ b/src/W.php\n\
+                     @@ -1,2 +1,2 @@ timeout: 120000\n-loop\n+stop\n z\n";
+        write(project.app().join("0.patch"), patch).unwrap();
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
 
         // GNU patch may apply it where its context differs.

@@ -19,13 +19,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
-/// Starts of header lines that `parse` gives up on. Git quotes a file name that
-/// is not plain ASCII, and escapes it.
-const UNREADABLE: &[&str] = &["rename from ", "copy from ", "--- \"", "+++ \""];
-/// What the headers of a patch to a symlink end in, its file mode, and how they
-/// start. A hunk header or a commit message may end in that number too.
+/// Starts of file headers that `parse` gives up on. Git quotes a file name that is
+/// not plain ASCII, and escapes it.
+const QUOTED: &[&str] = &["--- \"", "+++ \""];
+/// What starts a line of git's own headers if the patch renames or copies a file,
+/// and what ends one, its file mode, if it changes a symlink.
+const MOVES: &[&str] = &["rename from ", "copy from "];
 const SYMLINK: &str = " 120000";
-const MODES: &[&str] = &["index ", "old mode", "new mode", "new file", "deleted file"];
 
 /// The lines of one hunk before and after it is applied.
 #[derive(Default)]
@@ -190,6 +190,9 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
     let mut changes: Vec<Change> = Vec::new();
     let mut from = None;
+    // Whether the line is one of git's own headers, from `diff --git` to `+++`. A
+    // commit message or a hunk header may hold text that looks like one.
+    let mut header = false;
     // Lines the current hunk still has to come, before and after. They tell a
     // removed line that starts with `--` from the header of the next file.
     let (mut before, mut after) = (0, 0);
@@ -213,13 +216,17 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
                 after = usize::saturating_sub(after, 1);
             }
             hunk.at_end = matches!(mark, Some('+' | '-'));
-        } else if UNREADABLE.iter().any(|start| line.starts_with(start))
-            || (line.ends_with(SYMLINK) && MODES.iter().any(|start| line.starts_with(start)))
+        } else if line.starts_with("diff --git ") {
+            header = true;
+        } else if QUOTED.iter().any(|start| line.starts_with(start))
+            || header
+                && (line.ends_with(SYMLINK) || MOVES.iter().any(|start| line.starts_with(start)))
         {
             return None;
         } else if let Some(path) = line.strip_prefix("--- ") {
             from = target(path, depth);
         } else if let Some(path) = line.strip_prefix("+++ ") {
+            header = false;
             let path = match (from.take(), target(path, depth)) {
                 // `git apply` takes `W.php` to `W.php.new` as a change to `W.php`.
                 (Some(old), Some(new)) if new.starts_with(old) => old,
