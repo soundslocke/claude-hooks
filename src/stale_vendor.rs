@@ -182,8 +182,8 @@ fn changed(git: &Git) -> Vec<PathBuf> {
         "checkout" | "switch" => match created(git) {
             // The new branch starts where the checkout already is.
             Some(branch) if branch.start_point.is_none() => return Vec::new(),
-            Some(_) => Vec::new(),
-            None => restored(git),
+            None if git.subcommand == "checkout" => restored(git),
+            _ => Vec::new(),
         },
         _ => return Vec::new(),
     };
@@ -206,12 +206,26 @@ fn restored(git: &Git) -> Vec<PathBuf> {
             .filter(|a| !a.starts_with('-'))
             .collect(),
     };
-    let paths = names.into_iter().map(|name| locate(name, &git.dir));
-    // Without `--`, the first name may be the commit to take the files from.
-    paths
+    // Without `--`, the first name may be the commit to take the files from. It is
+    // empty if a substitution names it.
+    let is_path = |name: &str| !name.is_empty() && locate(name, &git.dir).exists();
+    names
+        .into_iter()
         .enumerate()
-        .filter(|(i, path)| *i > 0 || dashes.is_some() || path.exists())
-        .map(|(_, path)| path.canonicalize().unwrap_or(path))
+        .filter(|(i, name)| *i > 0 || dashes.is_some() || is_path(name))
+        .filter_map(|(_, name)| {
+            // `:/` is the top of the repository.
+            if name.starts_with(':') {
+                return repository_of(&git.dir);
+            }
+            // A pattern may match anything in the directory it starts in.
+            let plain = match name.find(['*', '?', '[', '{']) {
+                Some(at) => &name[..name[..at].rfind('/').map_or(0, |slash| slash + 1)],
+                None => name,
+            };
+            let path = locate(plain, &git.dir);
+            Some(path.canonicalize().unwrap_or(path))
+        })
         .collect()
 }
 
@@ -743,12 +757,16 @@ mod tests {
         project.installed(&widgets, true);
         create_dir_all(project.0.join(".git")).unwrap();
         create_dir_all(project.0.join("other/.git")).unwrap();
+        create_dir_all(project.app().join("docs")).unwrap();
         for command in [
             "git pull && php artisan migrate",
             "git checkout main && composer install && vendor/bin/pest",
             "git checkout -b fix origin/main && vendor/bin/pest",
             "git checkout main composer.lock && vendor/bin/pest",
             "git checkout main -- . && vendor/bin/pest",
+            "git checkout main -- composer.* && vendor/bin/pest",
+            "git switch docs && vendor/bin/pest",
+            "cd docs && git checkout $(git merge-base HEAD main) && ../vendor/bin/pest",
             "git -C .. reset --hard origin/main; vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
