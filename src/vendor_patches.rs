@@ -91,19 +91,33 @@ impl Change {
             text.lines().map(str::to_string).collect()
         });
         self.hunks.iter().rev().all(|hunk| {
-            // The closest match, as `git apply` picks. Like it, hold a hunk at
-            // either end of the file to that end. Else one that only deletes
-            // lines there would match a file that still has them.
-            let found = (0..=lines.len())
-                .filter(|&at| lines[at..].starts_with(&hunk.after))
-                .filter(|&at| hunk.line > 1 || at == 0)
-                .filter(|&at| !hunk.at_end || at + hunk.after.len() == lines.len())
-                .min_by_key(|at| hunk.line.abs_diff(at + 1));
-            if let Some(at) = found {
+            let before = hunk.closest(&hunk.before, lines);
+            // Further off than the lines it replaces, what the hunk leaves is
+            // only a copy elsewhere in the file.
+            let found = hunk
+                .closest(&hunk.after, lines)
+                .filter(|(away, _)| before.is_none_or(|(nearer, _)| nearer >= *away));
+            if let Some((_, at)) = found {
                 lines.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
             }
             found.is_some()
         })
+    }
+}
+
+impl Hunk {
+    /// How far from the hunk's line `part`, its lines before or after, stands
+    /// in `lines`, and at which index. The closest match, as `git apply` picks.
+    fn closest(&self, part: &[String], lines: &[String]) -> Option<(usize, usize)> {
+        // Like `git apply`, hold a hunk at either end of the file to that end.
+        // Else one that only deletes lines there would match a file that still
+        // has them.
+        (0..=lines.len())
+            .filter(|&at| lines[at..].starts_with(part))
+            .filter(|&at| self.line > 1 || at == 0)
+            .filter(|&at| !self.at_end || at + part.len() == lines.len())
+            .map(|at| (self.line.abs_diff(at + 1), at))
+            .min()
     }
 }
 

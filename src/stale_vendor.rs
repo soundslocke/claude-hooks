@@ -533,6 +533,16 @@ mod tests {
     }
 
     #[test]
+    fn denies_a_test_run_without_a_patch_whose_result_stands_elsewhere() {
+        let project = Project::new("twins");
+        let patch = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
+        project.patched(&[patch], "a\nloop\nz\na\nstop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+        project.patched(&[patch], "a\nstop\nz\na\nloop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+    }
+
+    #[test]
     fn finds_the_file_of_a_patch_whose_headers_name_two() {
         let project = Project::new("names");
         let hunk = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
