@@ -4,7 +4,9 @@
 //! versions, and tests or migrations that need the new ones fail in ways that
 //! hide the cause. Comparing the lock with vendor/composer/installed.json names
 //! it before the run starts. So does looking for the project's Composer patches,
-//! which an install leaves out of a package it has no reason to touch.
+//! which an install leaves out of a package it has no reason to touch. The command
+//! that restores them succeeds even when it fails, so it may not share a line with
+//! the run.
 //!
 //! The project is the nearest directory holding composer.lock, looking up from
 //! where the run starts or from the `artisan` it names. A missing
@@ -28,11 +30,18 @@ const SHOWN: usize = 5;
 
 /// Composer subcommands that bring vendor/ in line with the lock.
 const INSTALLS: &[&str] = &["install", "i", "update", "u"];
-/// Those that reinstall every patched package, then run an install.
-const REPATCHES: &[&str] = &["patches-repatch", "prp"];
+/// Short names of composer-patches' `patches-relock` and `patches-repatch`.
+const PATCH_ALIASES: &[&str] = &["prl", "prp"];
 
 const DENY: &str = "DENIED: vendor/ is out of sync with composer.lock.";
 const DENY_UNPATCHED: &str = "DENIED: vendor/ lacks patches this project applies to its packages.";
+
+const DENY_CHAINED: &str =
+    "DENIED: a Composer patch command and a test or migration run on one line.
+
+Run them as two commands, the patch command first. `composer patches-repatch`
+exits 0 even when it fails, so `&&` does not stop the run after it. As a command
+of its own, that run is checked against what the patch command left in vendor/.";
 
 const ADVICE: &str = "Run `composer install` in that directory first. It installs exactly what the
 lock pins and changes no dependency. A merge, pull or checkout that changes
@@ -41,11 +50,12 @@ versions then fail. A test suite that rebuilds its database per test retries the
 failing migration every time, so the run looks hung rather than failing fast.";
 
 const REPATCH_ADVICE: &str =
-    "Run `composer patches-repatch` in that directory first. It reinstalls the
-patched packages with every patch in patches.lock.json, then runs
-`composer install`. An install alone is not enough: it patches only a package it
-installs or updates, so it skips a patch that is newer than the package. Code
-that relies on the patch then fails, or hangs if the patch fixes a loop.
+    "Run `composer patches-repatch` in that directory first, as a command of its own.
+It reinstalls the patched packages with every patch in patches.lock.json, then
+runs `composer install`. An install alone is not enough: it patches only a
+package it installs or updates, so it skips a patch that is newer than the
+package. Code that relies on the patch then fails, or hangs if the patch fixes a
+loop.
 
 If a patch file was edited and patches.lock.json was not updated since, run
 `composer patches-relock` before it, or the old edition is applied again.";
@@ -61,7 +71,7 @@ pub fn check(payload: &Payload) -> Option<String> {
     }
 
     let mut in_sync: Vec<PathBuf> = Vec::new();
-    let mut installs = false;
+    let (mut installs, mut repatches) = (false, false);
     for script in scripts(command, &payload.cwd).ok()? {
         for (command, dir) in script.commands.iter().zip(&script.dirs) {
             let words = plain(command);
@@ -69,16 +79,18 @@ pub fn check(payload: &Payload) -> Option<String> {
                 continue;
             };
             if run.name == "composer" {
-                if run.args.iter().any(|a| REPATCHES.contains(a)) {
-                    return None;
-                }
                 installs |= run.args.iter().any(|a| INSTALLS.contains(a));
+                repatches |= (run.args.iter())
+                    .any(|a| a.starts_with("patches-") || PATCH_ALIASES.contains(a));
             }
             // From the program as written, which holds its directory.
             let run = &words[words.len() - run.args.len() - 1..];
             let Some(project) = runner_base(run, dir).and_then(|base| project_of(&base)) else {
                 continue;
             };
+            if repatches {
+                return Some(DENY_CHAINED.to_string());
+            }
             if in_sync.contains(&project) {
                 continue;
             }
@@ -457,8 +469,6 @@ mod tests {
             let reason = bash_in(&project.app(), command).unwrap();
             assert!(reason.contains("composer patches-repatch"), "{command}");
         }
-        let fixed = "composer patches-repatch && vendor/bin/pest";
-        assert!(bash_in(&project.app(), fixed).is_none());
 
         project.patched(&[patch], "top\na\nstop\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
@@ -471,6 +481,22 @@ mod tests {
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
         let install = "composer install && vendor/bin/pest";
         assert!(bash_in(&project.app(), install).is_none());
+    }
+
+    #[test]
+    fn denies_a_test_run_on_the_same_line_as_a_patch_command() {
+        let project = Project::new("chained");
+        project.patched(&["@@ -1,2 +1,2 @@\n-loop\n+stop\n z\n"], "stop\nz\n");
+        for command in [
+            "composer patches-relock && composer patches-repatch && vendor/bin/pest",
+            "composer run patches-sync && php artisan test",
+            "composer prp; vendor/bin/pest",
+        ] {
+            assert!(bash_in(&project.app(), command).is_some(), "{command}");
+        }
+        for command in ["composer patches-repatch", "vendor/bin/pest"] {
+            assert!(bash_in(&project.app(), command).is_none(), "{command}");
+        }
     }
 
     #[test]
