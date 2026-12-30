@@ -760,6 +760,18 @@ mod tests {
     }
 
     #[test]
+    fn passes_a_patch_that_deletes_a_file_it_changed() {
+        let project = Project::new("void");
+        // `git apply` leaves the file there, with the change.
+        let patch = "@@ -1,2 +1,2 @@\n-loop\n+stop\n z\n\
+                     --- a/src/W.php\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-stop\n-z\n";
+        project.patched(&[patch], "stop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+        project.patched(&[patch], "loop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+    }
+
+    #[test]
     fn passes_a_patch_listed_twice_but_applied_once() {
         let project = Project::new("twice");
         let hunk = "@@ -1,2 +1,2 @@\n-loop\n+stop\n z\n";

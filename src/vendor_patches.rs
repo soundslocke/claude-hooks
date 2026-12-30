@@ -46,6 +46,7 @@ struct Hunk {
 struct Change {
     path: PathBuf,
     hunks: Vec<Hunk>,
+    deletes: bool,
 }
 
 /// The text of the files the patches change. An absent file has none.
@@ -256,7 +257,9 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
             if old.starts_with('"') || new.starts_with('"') {
                 return None;
             }
-            let path = match (target(old, depth), target(new, depth)) {
+            let (old, new) = (target(old, depth), target(new, depth));
+            let deletes = new.is_none();
+            let path = match (old, new) {
                 // `git apply` takes `W.php` to `W.php.new` as a change to `W.php`.
                 (Some(old), Some(new)) if new.starts_with(old) => old,
                 (old, new) => new.or(old)?,
@@ -264,6 +267,7 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
             changes.push(Change {
                 path: PathBuf::from(path),
                 hunks: Vec::new(),
+                deletes,
             });
         } else if let Some((start, old, new)) = hunk_header(line) {
             let Some(change) = changes.last_mut() else {
@@ -276,6 +280,18 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
             (before, after) = (old, new);
         }
     }
+    // `git apply` deletes files before it writes the others, so one that a patch
+    // changes and then deletes stays as the change has it.
+    let void: Vec<bool> = changes
+        .iter()
+        .enumerate()
+        .map(|(i, change)| {
+            let same = |other: &Change| other.path == change.path;
+            change.deletes && changes[..i].iter().any(same) && !changes[i + 1..].iter().any(same)
+        })
+        .collect();
+    let mut void = void.into_iter();
+    changes.retain(|_| void.next() == Some(false));
     Some(changes)
 }
 
