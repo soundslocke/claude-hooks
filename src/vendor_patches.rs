@@ -19,9 +19,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{from_slice, Value};
 
-/// Starts of file headers that `parse` gives up on. Git quotes a file name that is
-/// not plain ASCII, and escapes it.
-const QUOTED: &[&str] = &["--- \"", "+++ \""];
 /// What starts a line of git's own headers if the patch renames or copies a file,
 /// and what ends one, its file mode, if it changes a symlink.
 const MOVES: &[&str] = &["rename from ", "copy from "];
@@ -204,15 +201,15 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 /// The changes in a unified diff, with `depth` leading directories dropped from
 /// its paths, or None if it cannot be undone.
 fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
+    let text: Vec<&str> = lines(text).collect();
     let mut changes: Vec<Change> = Vec::new();
-    let mut from = None;
     // Whether the line is one of git's own headers, from `diff --git` to `+++`. A
     // commit message or a hunk header may hold text that looks like one.
     let mut header = false;
     // Lines the current hunk still has to come, before and after. They tell a
     // removed line that starts with `--` from the header of the next file.
     let (mut before, mut after) = (0, 0);
-    for line in lines(text) {
+    for (i, &line) in text.iter().enumerate() {
         if before > 0 || after > 0 {
             let Some(hunk) = changes.last_mut().and_then(|c| c.hunks.last_mut()) else {
                 break;
@@ -234,16 +231,17 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
             hunk.at_end = matches!(mark, Some('+' | '-'));
         } else if line.starts_with("diff --git ") {
             header = true;
-        } else if QUOTED.iter().any(|start| line.starts_with(start))
-            || header
-                && (line.ends_with(SYMLINK) || MOVES.iter().any(|start| line.starts_with(start)))
+        } else if header
+            && (line.ends_with(SYMLINK) || MOVES.iter().any(|start| line.starts_with(start)))
         {
             return None;
-        } else if let Some(path) = line.strip_prefix("--- ") {
-            from = target(path, depth);
-        } else if let Some(path) = line.strip_prefix("+++ ") {
+        } else if let Some((old, new)) = file_header(&text[i..]) {
             header = false;
-            let path = match (from.take(), target(path, depth)) {
+            // Git quotes a file name that is not plain ASCII, and escapes it.
+            if old.starts_with('"') || new.starts_with('"') {
+                return None;
+            }
+            let path = match (target(old, depth), target(new, depth)) {
                 // `git apply` takes `W.php` to `W.php.new` as a change to `W.php`.
                 (Some(old), Some(new)) if new.starts_with(old) => old,
                 (old, new) => new.or(old)?,
@@ -264,6 +262,17 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
         }
     }
     Some(changes)
+}
+
+/// The old and new names in the file header that `lines` start with, if any. Like
+/// `git apply`, takes one only with a hunk right after it, since a commit message
+/// may hold a line that looks like either half.
+fn file_header<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    let [old, new, hunk, ..] = lines else {
+        return None;
+    };
+    hunk_header(hunk)?;
+    Some((old.strip_prefix("--- ")?, new.strip_prefix("+++ ")?))
 }
 
 /// The path in a file header, or None for /dev/null.

@@ -710,7 +710,7 @@ mod tests {
 
         // Only git's own headers count, not a commit message or the line of code
         // in a hunk header.
-        let patch = "copy from upstream, with a timeout of 120000\n\n\
+        let patch = "copy from upstream, with a timeout of 120000\n+++ faster\n\n\
                      diff --git a/src/W.php b/src/W.php\n--- a/src/W.php\n+++ b/src/W.php\n\
                      @@ -1,2 +1,2 @@ timeout: 120000\n-loop\n+stop\n z\n";
         write(project.app().join("0.patch"), patch).unwrap();
