@@ -23,11 +23,13 @@ use std::fs::{metadata, read_to_string, OpenOptions};
 use std::io::Write;
 
 /// CPU seconds before a process is sent SIGXCPU, which ends it unless it
-/// chooses otherwise, as every Go program does. Set well above routine work: a
-/// worker of a large parallel test suite needs an estimated 30 to 40.
+/// chooses otherwise, as every Go program does. Set above routine work: a worker
+/// of a large parallel test suite used about 70.
 const LIMIT_SECONDS: u32 = 120;
-/// What a command that needs more is told to raise its limit to.
-const RAISED_SECONDS: u32 = 3600;
+/// What a command that needs more is told to raise its limit to. Kept low, since
+/// a raise covers every process the command starts: a test worker stuck in a
+/// loop once ran on for 20 minutes under a raise to an hour.
+const RAISED_SECONDS: u32 = 600;
 /// CPU seconds before the kernel kills a process outright. Above the raised
 /// limit, since a process that reaches both at once is only reported as
 /// `Killed`, which reads as running out of memory.
@@ -56,8 +58,9 @@ pub fn install() -> Option<String> {
          time limit exceeded\", exit 152 or signal 24, and the shell prints a [cpu-limit] note. \
          That is this limit, not a crash or a lack of memory. A command that \
          sets its own EXIT trap or ends in `exec` prints no note, so a process stopped inside its \
-         pipe passes for a success. If the work was meant to be heavy, such as a large \
-         build or a full test suite in one process, rerun it as \
+         pipe passes for a success. Never raise the limit in advance: a parallel test suite \
+         stays under it, since each worker has its own. Only when a command was stopped, and one \
+         process of it was meant to be that heavy, such as a large build, rerun it as \
          `ulimit -St {RAISED_SECONDS}; <command>`. It goes no higher, not even with `!`. If a job \
          needs more, ask the user to run it in a terminal outside Claude Code. If the work was not \
          meant to be heavy, it is a runaway loop: find its cause before running it again. The same \
