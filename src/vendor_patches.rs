@@ -11,7 +11,8 @@
 //! undone here: one fetched from a URL, one that renames or copies a file, changes
 //! a symlink or a submodule, or has a quoted file name, and one with a patch tool
 //! of its own, which may apply it loosely. Such a patch is not checked, nor are
-//! those before it.
+//! those before it. A change to a binary file, a file's mode or an empty file is
+//! not looked for either, as it has no lines, but the rest of its patch is.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
