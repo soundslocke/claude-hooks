@@ -211,14 +211,19 @@ fn restored(git: &Git, repository: &Path) -> Vec<PathBuf> {
             .filter(|a| !a.starts_with('-'))
             .collect(),
     };
-    // Without `--`, the first name may be the commit to take the files from. It is
-    // empty if a substitution names it.
-    let is_path = |name: &str| !name.is_empty() && locate(name, &git.dir).exists();
+    // Without `--`, a lone name is a branch or a commit unless it is a file or can
+    // only be a path. A directory gives way to a branch of the same name.
+    if let (None, [name]) = (dashes, names.as_slice()) {
+        if !name.ends_with(['/', '.']) && !locate(name, &git.dir).is_file() {
+            return Vec::new();
+        }
+    }
+    // The first of several may be the commit to take the files from. As a path that
+    // is not there, it does no harm. It is empty if a substitution names it.
     names
         .into_iter()
-        .enumerate()
-        .filter(|(i, name)| *i > 0 || dashes.is_some() || is_path(name))
-        .map(|(_, name)| {
+        .filter(|name| dashes.is_some() || !name.is_empty())
+        .map(|name| {
             // `:/` is the top of the repository.
             if name.starts_with(':') {
                 return repository.to_path_buf();
@@ -773,6 +778,7 @@ mod tests {
             "git checkout main -- . && vendor/bin/pest",
             "git checkout main -- composer.* && vendor/bin/pest",
             "git switch docs && vendor/bin/pest",
+            "git checkout docs && vendor/bin/pest",
             "cd docs && git checkout $(git merge-base HEAD main) && ../vendor/bin/pest",
             "git -C .. reset --hard origin/main; vendor/bin/pest",
         ] {
@@ -782,6 +788,7 @@ mod tests {
             "vendor/bin/pest && git checkout main",
             "git checkout -b fix && vendor/bin/pest",
             "git checkout main src/W.php && vendor/bin/pest",
+            "git checkout docs/ && vendor/bin/pest",
             "git reset HEAD~1 && vendor/bin/pest",
             "git -C ../other pull && vendor/bin/pest",
         ] {
