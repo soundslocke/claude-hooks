@@ -96,9 +96,11 @@ pub fn check(payload: &Payload) -> Option<String> {
             if in_sync.contains(&project) {
                 continue;
             }
+            let Some(drifted) = drift(&project) else {
+                continue;
+            };
             // An install patches the packages it changes, so only the others
             // can be left without a patch.
-            let drifted = drift(&project).unwrap_or_default();
             let names: Vec<String> = drifted.iter().map(|d| d.package.clone()).collect();
             let missing = unpatched(&project, &names);
             let drifted = if installs { Vec::new() } else { drifted };
@@ -479,7 +481,13 @@ mod tests {
         project.patched(&[patch], "top\na\nhalt\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
 
+        // A repatch would delete the package, then fail on the broken lock.
+        project.patched(&[patch], "top\na\nloop\nz\n");
+        write(project.app().join("composer.lock"), "<<<<<<< HEAD").unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
         // Without installed.json an install reinstalls every package.
+        project.patched(&[patch], "top\na\nloop\nz\n");
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
         let install = "composer install && vendor/bin/pest";
         assert!(bash_in(&project.app(), install).is_none());
