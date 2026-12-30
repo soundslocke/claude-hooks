@@ -68,6 +68,9 @@ static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[;&|()`\n]+")
 
 /// One command line: the one given, or a string a shell in it runs.
 pub struct Script {
+    /// Which command of the line given runs it, then which command of that one's
+    /// string, and so on. Empty for the line itself.
+    pub origin: Vec<usize>,
     pub commands: Vec<Command>,
     /// The directory each command runs in.
     pub dirs: Vec<PathBuf>,
@@ -83,8 +86,20 @@ pub struct Script {
 pub fn scripts(text: &str, cwd: &str) -> Result<Vec<Script>, Unlexable> {
     let mut found = Vec::new();
     let vars = HashMap::new();
-    collect(text, Path::new(cwd), None, false, vars, 0, &mut found)?;
+    collect(text, Path::new(cwd), None, false, vars, &[], &mut found)?;
     Ok(found)
+}
+
+/// Every command of `scripts` and the directory it runs in, in the order they run.
+pub fn in_order(scripts: &[Script]) -> Vec<(&Command, &Path)> {
+    let mut commands: Vec<(Vec<usize>, &Command, &Path)> = Vec::new();
+    for script in scripts {
+        for (i, (command, dir)) in script.commands.iter().zip(&script.dirs).enumerate() {
+            commands.push(([script.origin.as_slice(), &[i]].concat(), command, dir));
+        }
+    }
+    commands.sort_by(|a, b| a.0.cmp(&b.0));
+    commands.into_iter().map(|(_, c, dir)| (c, dir)).collect()
 }
 
 fn collect(
@@ -93,14 +108,14 @@ fn collect(
     timeout: Option<f64>,
     fed: bool,
     mut vars: HashMap<String, String>,
-    depth: usize,
+    origin: &[usize],
     found: &mut Vec<Script>,
 ) -> Result<(), Unlexable> {
     let mut commands = lex(text)?;
     fill_in(&mut commands, &mut vars);
     let dirs = directories(&commands, cwd);
     let mut inner = Vec::new();
-    if depth < MAX_DEPTH {
+    if origin.len() < MAX_DEPTH {
         for (i, command) in commands.iter().enumerate() {
             // A shell's name given to one of these is only text.
             if only_reads(&command.words) {
@@ -110,20 +125,23 @@ fn collect(
             let limit = tighter(timeout, launch(&words).and_then(|l| l.timeout));
             let fed = fed || has_stdin(&commands, i);
             for line in shell_input(&commands, i, &words) {
-                inner.push((line, dirs[i].clone(), limit, fed));
+                inner.push((i, line, limit, fed));
             }
         }
     }
     let at = found.len();
     found.push(Script {
+        origin: origin.to_vec(),
         commands,
         dirs,
         timeout,
         fed,
         unread: Vec::new(),
     });
-    for (line, dir, timeout, fed) in inner {
-        if collect(&line, &dir, timeout, fed, vars.clone(), depth + 1, found).is_err() {
+    for (i, line, timeout, fed) in inner {
+        let dir = found[at].dirs[i].clone();
+        let origin = [origin, &[i]].concat();
+        if collect(&line, &dir, timeout, fed, vars.clone(), &origin, found).is_err() {
             found[at].unread.push(plain_text(&line, &dir));
         }
     }

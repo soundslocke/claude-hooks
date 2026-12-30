@@ -23,7 +23,7 @@ use serde_json::{from_slice, Value};
 
 use crate::branch_upstream::{git, stays, Git};
 use crate::payload::Payload;
-use crate::script::{is_partial, launch, locate, plain, scripts, takes_next, Launch};
+use crate::script::{in_order, is_partial, launch, locate, plain, scripts, takes_next, Launch};
 use crate::shell::{basename, unversioned, Command};
 use crate::vendor_patches::unpatched;
 
@@ -98,72 +98,69 @@ pub fn check(payload: &Payload) -> Option<String> {
     // The repositories whose checkout the line has changed so far.
     let mut moved: Vec<PathBuf> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
-    // Looked for first, since a `bash -c` string comes after the line it is in.
     let repatches = scripts
         .iter()
         .flat_map(|s| &s.commands)
         .any(is_patch_command);
-    for script in scripts {
-        for (command, dir) in script.commands.iter().zip(&script.dirs) {
-            let words = plain(command);
-            if let Some(git) = git(&words, dir).filter(moves) {
-                moved.extend(repository_of(&git.dir));
-            }
-            let Some(run) = launch(&words) else {
-                continue;
-            };
-            if let Some(args) = composer_args(&run) {
-                if args.iter().any(|a| INSTALLS.contains(a)) {
-                    let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
-                    let dir = working_dir(command, args, dir);
-                    // Without plugins, composer-patches does not patch what the
-                    // install adds. The run has to wait for one that does.
-                    let bare = args.contains(&"--no-plugins")
-                        && dir
-                            .as_deref()
-                            .and_then(project_of)
-                            .is_some_and(|p| patches(&p, !no_dev));
-                    if !bare {
-                        installs.push((dir, !no_dev));
-                    }
+    for (command, dir) in in_order(&scripts) {
+        let words = plain(command);
+        if let Some(git) = git(&words, dir).filter(moves) {
+            moved.extend(repository_of(&git.dir));
+        }
+        let Some(run) = launch(&words) else {
+            continue;
+        };
+        if let Some(args) = composer_args(&run) {
+            if args.iter().any(|a| INSTALLS.contains(a)) {
+                let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
+                let dir = working_dir(command, args, dir);
+                // Without plugins, composer-patches does not patch what the
+                // install adds. The run has to wait for one that does.
+                let bare = args.contains(&"--no-plugins")
+                    && dir
+                        .as_deref()
+                        .and_then(project_of)
+                        .is_some_and(|p| patches(&p, !no_dev));
+                if !bare {
+                    installs.push((dir, !no_dev));
                 }
             }
-            // From the program as written, which holds its directory.
-            let run = &words[words.len() - run.args.len() - 1..];
-            let Some(project) = runner_base(run, dir).and_then(|base| project_of(&base)) else {
-                continue;
-            };
-            if repatches {
-                return Some(DENY_CHAINED.to_string());
-            }
-            if repository_of(&project).is_some_and(|repository| moved.contains(&repository)) {
-                return Some(DENY_MOVED.to_string());
-            }
-            // One in a directory only known at runtime may be for this project.
-            let install = installs
-                .iter()
-                .rev()
-                .find(|(dir, _)| match dir {
-                    Some(dir) => project_of(dir).as_ref() == Some(&project),
-                    None => true,
-                })
-                .map(|&(_, dev)| dev);
-            let Some((drifted, current)) = drift(&project, install) else {
-                continue;
-            };
-            // An install patches the packages it changes, so only the others
-            // can be left without a patch. One the line deletes or reinstalls
-            // is not excused: it gets the old edition of a patch that was
-            // edited and not relocked.
-            let missing = unpatched(&project, &current);
-            let drifted = if install.is_some() {
-                Vec::new()
-            } else {
-                drifted
-            };
-            if !drifted.is_empty() || !missing.is_empty() {
-                return Some(denial(&project, missing, drifted));
-            }
+        }
+        // From the program as written, which holds its directory.
+        let run = &words[words.len() - run.args.len() - 1..];
+        let Some(project) = runner_base(run, dir).and_then(|base| project_of(&base)) else {
+            continue;
+        };
+        if repatches {
+            return Some(DENY_CHAINED.to_string());
+        }
+        if repository_of(&project).is_some_and(|repository| moved.contains(&repository)) {
+            return Some(DENY_MOVED.to_string());
+        }
+        // One in a directory only known at runtime may be for this project.
+        let install = installs
+            .iter()
+            .rev()
+            .find(|(dir, _)| match dir {
+                Some(dir) => project_of(dir).as_ref() == Some(&project),
+                None => true,
+            })
+            .map(|&(_, dev)| dev);
+        let Some((drifted, current)) = drift(&project, install) else {
+            continue;
+        };
+        // An install patches the packages it changes, so only the others
+        // can be left without a patch. One the line deletes or reinstalls
+        // is not excused: it gets the old edition of a patch that was
+        // edited and not relocked.
+        let missing = unpatched(&project, &current);
+        let drifted = if install.is_some() {
+            Vec::new()
+        } else {
+            drifted
+        };
+        if !drifted.is_empty() || !missing.is_empty() {
+            return Some(denial(&project, missing, drifted));
         }
     }
     None
@@ -541,6 +538,7 @@ mod tests {
             "git diff composer.lock",
             "cat test.php",
             "composer install && php artisan test",
+            "bash -c 'composer install' && php artisan test",
             "composer install --no-plugins && php artisan test",
             "composer install -d \"$PWD\" && php artisan test",
             "composer install -d ../$dir && php artisan test",
