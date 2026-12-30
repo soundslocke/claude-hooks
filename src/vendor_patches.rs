@@ -203,8 +203,9 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
     let text: Vec<&str> = lines(text).collect();
     let mut changes: Vec<Change> = Vec::new();
-    // Whether the line is one of git's own headers, from `diff --git` to `+++`. A
-    // commit message or a hunk header may hold text that looks like one.
+    // Whether the line is one of git's own headers, from `diff --git` to `+++`, or to
+    // a blank line if no hunk follows. A commit message or a hunk header may hold
+    // text that looks like one.
     let mut header = false;
     // Lines the current hunk still has to come, before and after. They tell a
     // removed line that starts with `--` from the header of the next file.
@@ -231,6 +232,8 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
             hunk.at_end = matches!(mark, Some('+' | '-'));
         } else if line.starts_with("diff --git ") {
             header = true;
+        } else if line.is_empty() {
+            header = false;
         } else if header
             && (line.ends_with(SYMLINK) || MOVES.iter().any(|start| line.starts_with(start)))
         {

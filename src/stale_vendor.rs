@@ -708,9 +708,11 @@ mod tests {
             assert!(run.is_none(), "{headers}");
         }
 
-        // Only git's own headers count, not a commit message or the line of code
-        // in a hunk header.
-        let patch = "copy from upstream, with a timeout of 120000\n+++ faster\n\n\
+        // Only git's own headers count, not the message of a second commit or the
+        // line of code in a hunk header.
+        let patch = "diff --git a/src/E.php b/src/E.php\nnew file mode 100644\n\
+                     index 0000000..e69de29\n\n\
+                     copy from upstream, with a timeout of 120000\n+++ faster\n\n\
                      diff --git a/src/W.php b/src/W.php\n--- a/src/W.php\n+++ b/src/W.php\n\
                      @@ -1,2 +1,2 @@ timeout: 120000\n-loop\n+stop\n z\n";
         write(project.app().join("0.patch"), patch).unwrap();
