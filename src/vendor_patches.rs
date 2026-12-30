@@ -94,8 +94,7 @@ pub fn unpatched(project: &Path, roots: &HashMap<String, PathBuf>) -> Vec<String
                 }
                 let url = patch.get("url")?.as_str()?;
                 let depth = patch.get("depth").and_then(Value::as_u64).unwrap_or(1);
-                let text = read(project.join(url)).ok()?;
-                let text = String::from_utf8_lossy(&text);
+                let text = decode(&read(project.join(url)).ok()?);
                 Some((url, parse(&text, usize::try_from(depth).ok()?)?))
             })
             .filter(|(_, changes)| !changes.iter().rev().all(|c| c.undo(root, &mut files)))
@@ -111,10 +110,9 @@ impl Change {
     /// Takes the change back out of `files`, which are read from `root` when
     /// first needed. Returns false, and leaves them alone, if it is not in them.
     fn undo(&self, root: &Path, files: &mut Files) -> bool {
-        let text = files.entry(self.path.clone()).or_insert_with(|| {
-            let bytes = read(root.join(&self.path)).unwrap_or_default();
-            String::from_utf8_lossy(&bytes).into_owned()
-        });
+        let text = files
+            .entry(self.path.clone())
+            .or_insert_with(|| decode(&read(root.join(&self.path)).unwrap_or_default()));
         // If .gitattributes gives the file CRLF, `git apply` fits a patch without
         // it all the same, and writes every line back with it.
         let crlf = text.contains('\n')
@@ -198,6 +196,18 @@ impl Hunk {
     }
 }
 
+/// `bytes` as text with one character for each. Read as UTF-8, all bytes that are
+/// not valid would look alike, and so would a file with and without a patch to them.
+fn decode(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// The path whose bytes `decode` made `text` of.
+fn encode(text: &str) -> PathBuf {
+    let bytes: Vec<u8> = text.chars().filter_map(|c| u8::try_from(c).ok()).collect();
+    PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The lines of `text`, which keep any carriage return. A patch may be there
 /// only to remove those, and `git apply` compares them too.
 fn lines(text: &str) -> impl Iterator<Item = &str> {
@@ -259,7 +269,7 @@ fn parse(text: &str, depth: usize) -> Option<Vec<Change>> {
                 (old, new) => new.or(old)?,
             };
             changes.push(Change {
-                path: PathBuf::from(path),
+                path: encode(path),
                 hunks: Vec::new(),
                 deletes,
             });
@@ -303,7 +313,7 @@ fn file_header<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
 /// The path in a file header, or None for /dev/null.
 fn target(header: &str, depth: usize) -> Option<&str> {
     // `diff` puts a timestamp after a tab.
-    let path = header.split('\t').next()?.trim_end();
+    let path = header.split('\t').next()?.trim_ascii_end();
     if path == "/dev/null" {
         return None;
     }

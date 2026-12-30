@@ -637,6 +637,19 @@ mod tests {
     }
 
     #[test]
+    fn denies_a_test_run_without_a_patch_to_latin_1_text() {
+        let project = Project::new("latin");
+        project.patched(&[""], "");
+        let patch = b"--- a/src/\xc3\xa9.php\n+++ b/src/\xc3\xa9.php\n@@ -1 +1 @@\n-\xe9\n+\xe8\n";
+        write(project.app().join("0.patch"), patch).unwrap();
+        let file = project.app().join("vendor/acme/widgets/src/\u{e9}.php");
+        write(&file, b"\xe9\n").unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_some());
+        write(&file, b"\xe8\n").unwrap();
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+    }
+
+    #[test]
     fn denies_a_test_run_without_a_patch_whose_result_stands_elsewhere() {
         let project = Project::new("twins");
         let patch = "@@ -1,3 +1,3 @@\n a\n-loop\n+stop\n z\n";
