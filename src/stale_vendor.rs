@@ -22,7 +22,7 @@ use serde_json::{from_slice, Value};
 
 use crate::payload::Payload;
 use crate::script::{launch, locate, plain, scripts};
-use crate::shell::{basename, unversioned};
+use crate::shell::{basename, unversioned, Command};
 use crate::vendor_patches::unpatched;
 
 /// Drifted packages listed in the reason before the rest are summarized.
@@ -73,8 +73,14 @@ pub fn check(payload: &Payload) -> Option<String> {
     }
 
     let mut in_sync: Vec<PathBuf> = Vec::new();
-    let (mut installs, mut repatches) = (false, false);
-    for script in scripts(command, &payload.cwd).ok()? {
+    let mut installs = false;
+    let scripts = scripts(command, &payload.cwd).ok()?;
+    // Looked for first, since a `bash -c` string comes after the line it is in.
+    let repatches = scripts
+        .iter()
+        .flat_map(|s| &s.commands)
+        .any(is_patch_command);
+    for script in scripts {
         for (command, dir) in script.commands.iter().zip(&script.dirs) {
             let words = plain(command);
             let Some(run) = launch(&words) else {
@@ -82,8 +88,6 @@ pub fn check(payload: &Payload) -> Option<String> {
             };
             if run.name == "composer" {
                 installs |= run.args.iter().any(|a| INSTALLS.contains(a));
-                repatches |= (run.args.iter())
-                    .any(|a| a.starts_with("patches-") || PATCH_ALIASES.contains(a));
             }
             // From the program as written, which holds its directory.
             let run = &words[words.len() - run.args.len() - 1..];
@@ -111,6 +115,14 @@ pub fn check(payload: &Payload) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether `command` is one that composer-patches adds to Composer.
+fn is_patch_command(command: &Command) -> bool {
+    launch(&plain(command)).is_some_and(|run| {
+        run.name == "composer"
+            && (run.args.iter()).any(|a| a.starts_with("patches-") || PATCH_ALIASES.contains(a))
+    })
 }
 
 /// Where a test or migration run finds its project: the directory of the
@@ -501,6 +513,7 @@ mod tests {
             "composer patches-relock && composer patches-repatch && vendor/bin/pest",
             "composer run patches-sync && php artisan test",
             "composer prp; vendor/bin/pest",
+            "bash -c 'composer patches-repatch' && vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_some(), "{command}");
         }
