@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{from_slice, Value};
 
 use crate::payload::Payload;
-use crate::script::{launch, locate, plain, scripts, takes_next, Launch};
+use crate::script::{is_partial, launch, locate, plain, scripts, takes_next, Launch};
 use crate::shell::{basename, unversioned, Command};
 use crate::vendor_patches::unpatched;
 
@@ -77,9 +77,9 @@ pub fn check(payload: &Payload) -> Option<String> {
         return None;
     }
 
-    // The installs and updates on the line so far: the directory of each, and
-    // whether it covers dev packages.
-    let mut installs: Vec<(PathBuf, bool)> = Vec::new();
+    // The installs and updates on the line so far: the directory of each, if it is
+    // known, and whether it covers dev packages.
+    let mut installs: Vec<(Option<PathBuf>, bool)> = Vec::new();
     let scripts = scripts(command, &payload.cwd).ok()?;
     // Looked for first, since a `bash -c` string comes after the line it is in.
     let repatches = scripts
@@ -95,11 +95,14 @@ pub fn check(payload: &Payload) -> Option<String> {
             if let Some(args) = composer_args(&run) {
                 if args.iter().any(|a| INSTALLS.contains(a)) {
                     let no_dev = args.contains(&"--no-dev") || words.contains(&"COMPOSER_NO_DEV=1");
-                    let dir = working_dir(args, dir);
+                    let dir = working_dir(command, args, dir);
                     // Without plugins, composer-patches does not patch what the
                     // install adds. The run has to wait for one that does.
                     let bare = args.contains(&"--no-plugins")
-                        && project_of(&dir).is_some_and(|p| patches(&p, !no_dev));
+                        && dir
+                            .as_deref()
+                            .and_then(project_of)
+                            .is_some_and(|p| patches(&p, !no_dev));
                     if !bare {
                         installs.push((dir, !no_dev));
                     }
@@ -117,7 +120,10 @@ pub fn check(payload: &Payload) -> Option<String> {
             let install = installs
                 .iter()
                 .rev()
-                .find(|(dir, _)| !dir.is_absolute() || project_of(dir).as_ref() == Some(&project))
+                .find(|(dir, _)| match dir {
+                    Some(dir) => project_of(dir).as_ref() == Some(&project),
+                    None => true,
+                })
                 .map(|&(_, dev)| dev);
             let Some((drifted, current)) = drift(&project, install) else {
                 continue;
@@ -162,16 +168,24 @@ fn composer_args<'a>(run: &Launch<'a>) -> Option<&'a [&'a str]> {
     matches!(name, "composer" | "composer.phar").then(|| &args[..end.unwrap_or(args.len())])
 }
 
-/// The directory that Composer, run in `dir` with `args`, works in.
-fn working_dir(args: &[&str], dir: &Path) -> PathBuf {
+/// The directory that Composer works in, run by `command` in `dir` with `args`.
+/// None if it is only known at runtime.
+fn working_dir(command: &Command, args: &[&str], dir: &Path) -> Option<PathBuf> {
     let named = args.iter().enumerate().find_map(|(i, arg)| {
         if takes_next(arg, &["-d", "--working-dir"]) {
-            return args.get(i + 1).copied();
+            return args.get(i + 1).map(|path| (path, *path));
         }
         arg.strip_prefix("--working-dir=")
             .or_else(|| arg.strip_prefix("-d"))
+            .map(|path| (arg, path))
     });
-    named.map_or_else(|| dir.to_path_buf(), |path| locate(path, dir))
+    let path = match named {
+        Some((word, _)) if is_partial(command, word) => return None,
+        Some((_, path)) => locate(path, dir),
+        None => dir.to_path_buf(),
+    };
+    let known = path.is_absolute() && !path.to_string_lossy().contains('$');
+    known.then_some(path)
 }
 
 /// Where a test or migration run finds its project: the directory of the
@@ -480,6 +494,8 @@ mod tests {
             "composer install && php artisan test",
             "composer install --no-plugins && php artisan test",
             "composer install -d \"$PWD\" && php artisan test",
+            "composer install -d ../$dir && php artisan test",
+            "composer install --working-dir=\"$(git rev-parse --show-toplevel)/app\" && php artisan test",
             "cd .. && composer install -nd app && cd app && php artisan test",
             "cd .. && composer --working-dir=app install && php app/artisan test",
             "composer show phpunit/phpunit",
