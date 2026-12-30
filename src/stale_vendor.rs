@@ -45,7 +45,10 @@ const REPATCH_ADVICE: &str =
 patched packages with every patch in patches.lock.json, then runs
 `composer install`. An install alone is not enough: it patches only a package it
 installs or updates, so it skips a patch that is newer than the package. Code
-that relies on the patch then fails, or hangs if the patch fixes a loop.";
+that relies on the patch then fails, or hangs if the patch fixes a loop.
+
+If a patch file was edited and patches.lock.json was not updated since, run
+`composer patches-relock` before it, or the old edition is applied again.";
 
 pub fn check(payload: &Payload) -> Option<String> {
     let command = &payload.command;
