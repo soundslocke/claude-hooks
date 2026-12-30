@@ -673,6 +673,12 @@ mod tests {
             project.patched(&[&patch(line)], source);
             assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
         }
+
+        // Applied two lines above its place, where what it adds ends in the lines
+        // that it goes between.
+        let patch = "@@ -4,2 +4,4 @@\n end\n+b\n+end\n c\n";
+        project.patched(&[patch], "1\nend\nb\nend\nc\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]

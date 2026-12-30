@@ -130,13 +130,14 @@ impl Change {
             let Some(at) = hunk.closest(&hunk.after, &open) else {
                 return false;
             };
+            open[at..at + hunk.after.len()].fill("\n".to_string());
             // If the lines it replaces still stand in its place, a match
-            // elsewhere is only a copy. Lines an earlier hunk took do not count,
-            // since `git apply` passed them over.
+            // elsewhere is only a copy. Lines that are taken do not count. An
+            // earlier hunk's were passed over by `git apply`, and its own may
+            // end like the lines above them, as one method does like the next.
             if at != hunk.place && hunk.fits(&hunk.before, &open, hunk.place) {
                 return false;
             }
-            open[at..at + hunk.after.len()].fill("\n".to_string());
             found.push((at, hunk));
         }
         found.sort_by_key(|&(at, _)| Reverse(at));
