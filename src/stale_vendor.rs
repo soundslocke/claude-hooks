@@ -99,7 +99,7 @@ pub fn check(payload: &Payload) -> Option<String> {
                     // Without plugins, composer-patches does not patch what the
                     // install adds. The run has to wait for one that does.
                     let bare = args.contains(&"--no-plugins")
-                        && project_of(&dir).is_some_and(|p| p.join("patches.lock.json").is_file());
+                        && project_of(&dir).is_some_and(|p| patches(&p, !no_dev));
                     if !bare {
                         installs.push((dir, !no_dev));
                     }
@@ -214,6 +214,30 @@ fn past_options<'a>(args: &'a [&'a str]) -> &'a [&'a str] {
     args.get(at..).unwrap_or_default()
 }
 
+/// Whether an install in `project`, with or without dev packages, has patches to
+/// apply. Removing the plugin leaves patches.lock.json behind.
+fn patches(project: &Path, dev: bool) -> bool {
+    let lock = read(project.join("composer.lock"))
+        .ok()
+        .and_then(|bytes| from_slice::<Value>(&bytes).ok());
+    project.join("patches.lock.json").is_file()
+        && lock.is_some_and(|lock| locked(&lock, dev).any(|(name, _)| name == PATCHER))
+}
+
+/// The packages in composer.lock by name, with or without the dev ones.
+fn locked<'a>(lock: &'a Value, dev: bool) -> impl Iterator<Item = (&'a str, &'a Value)> + 'a {
+    let sections: &[&str] = if dev {
+        &["packages", "packages-dev"]
+    } else {
+        &["packages"]
+    };
+    sections
+        .iter()
+        .filter_map(|section| lock.get(*section)?.as_array())
+        .flatten()
+        .filter_map(|package| Some((package.get("name")?.as_str()?, package)))
+}
+
 /// The nearest directory at or above `base` holding composer.lock. A relative
 /// one holds a variable, so where it is cannot be told.
 fn project_of(base: &Path) -> Option<PathBuf> {
@@ -271,48 +295,35 @@ fn drift(project: &Path, dev: Option<bool>) -> Option<(Vec<String>, HashMap<Stri
 
     let mut drifted: Vec<String> = Vec::new();
     let mut current: HashMap<String, PathBuf> = HashMap::new();
-    let mut locked: Vec<&str> = Vec::new();
-    let sections: &[&str] = if with_dev {
-        &["packages", "packages-dev"]
-    } else {
-        &["packages"]
-    };
-    for section in sections {
-        let Some(packages) = lock.get(*section).and_then(Value::as_array) else {
-            continue;
-        };
-        for want in packages {
-            let Some(name) = want.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            locked.push(name);
-            let wanted = version(want);
-            match have.get(name) {
-                None => drifted.push(format!("{name}: locked {wanted}, not installed")),
-                Some(got) if version(got) != wanted => {
-                    let got = version(got);
-                    drifted.push(format!("{name}: locked {wanted}, installed {got}"));
-                }
-                Some(got) if reference(got) != reference(want) => drifted.push(format!(
-                    "{name}: locked {wanted} at a different commit than installed"
-                )),
-                Some(got) => {
-                    current.extend(directory(project, got).map(|dir| (name.to_lowercase(), dir)));
-                }
+    let mut names: Vec<&str> = Vec::new();
+    for (name, want) in locked(&lock, with_dev) {
+        names.push(name);
+        let wanted = version(want);
+        match have.get(name) {
+            None => drifted.push(format!("{name}: locked {wanted}, not installed")),
+            Some(got) if version(got) != wanted => {
+                let got = version(got);
+                drifted.push(format!("{name}: locked {wanted}, installed {got}"));
+            }
+            Some(got) if reference(got) != reference(want) => drifted.push(format!(
+                "{name}: locked {wanted} at a different commit than installed"
+            )),
+            Some(got) => {
+                current.extend(directory(project, got).map(|dir| (name.to_lowercase(), dir)));
             }
         }
     }
     let mut extra: Vec<&str> = have
         .keys()
         .copied()
-        .filter(|n| !locked.contains(n))
+        .filter(|n| !names.contains(n))
         .collect();
     extra.sort_unstable();
     for name in extra {
         let got = version(have[name]);
         drifted.push(format!("{name}: installed {got}, no longer locked"));
     }
-    if !locked.contains(&PATCHER) {
+    if !names.contains(&PATCHER) {
         current.clear();
     }
 
@@ -558,6 +569,9 @@ mod tests {
         project.lock(WIDGETS, "");
         project.installed(WIDGETS, true);
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+        project.installed("", true);
+        let bare = "composer install --no-plugins && vendor/bin/pest";
+        assert!(bash_in(&project.app(), bare).is_none());
 
         // It is a dev package, which this install left out.
         project.lock(WIDGETS, &package(PATCHER, "2.0.0", "bbb"));
@@ -583,7 +597,6 @@ mod tests {
         project.patched(&[patch], "top\na\nloop\nz\n");
         remove_file(project.app().join("vendor/composer/installed.json")).unwrap();
         assert!(bash_in(&project.app(), install).is_none());
-        let bare = "composer install --no-plugins && vendor/bin/pest";
         assert!(bash_in(&project.app(), bare).is_some());
 
         // An installer plugin put the package outside vendor/, and its author
