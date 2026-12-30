@@ -100,7 +100,8 @@ pub fn check(payload: &Payload) -> Option<String> {
                 reinstalled.extend(named.map(|a| a.to_string()));
             }
             if run.name == "rm" {
-                removed.extend(run.args.iter().map(|a| locate(a, dir)));
+                let paths = run.args.iter().map(|a| a.trim_end_matches("/*"));
+                removed.extend(paths.map(|path| locate(path, dir)));
             }
             // From the program as written, which holds its directory.
             let run = &words[words.len() - run.args.len() - 1..];
@@ -116,14 +117,18 @@ pub fn check(payload: &Payload) -> Option<String> {
             let Some((drifted, patches)) = drift(&project, installs) else {
                 continue;
             };
-            // An install patches the packages it changes or finds gone, so only
-            // the others can be left without a patch.
+            // An install patches the packages it changes or finds gone, which is
+            // all of them without installed.json. Only the others can be left
+            // without a patch.
             let vendor = project.join("vendor");
+            let gone = |path: &str| {
+                installs.is_some() && removed.iter().any(|r| vendor.join(path).starts_with(r))
+            };
             let patched_by_line = |package: &str| {
                 drifted.iter().any(|d| d.package == package)
-                    || reinstalled.iter().any(|name| name == package)
-                    || (installs.is_some()
-                        && removed.iter().any(|r| vendor.join(package).starts_with(r)))
+                    || reinstalled.iter().any(|name| covers(name, package))
+                    || gone(package)
+                    || gone("composer/installed.json")
             };
             let missing = if patches {
                 unpatched(&project, patched_by_line)
@@ -162,6 +167,15 @@ fn composer_args<'a>(run: &Launch<'a>) -> Option<&'a [&'a str]> {
         (name, args) = (basename(program), rest);
     }
     matches!(name, "composer" | "composer.phar").then_some(args)
+}
+
+/// Whether `name`, as given to `composer reinstall`, covers `package`. A `*` in it
+/// stands for any text.
+fn covers(name: &str, package: &str) -> bool {
+    match name.split_once('*') {
+        Some((start, end)) => package.starts_with(start) && package.ends_with(end),
+        None => name == package,
+    }
 }
 
 /// Where a test or migration run finds its project: the directory of the
@@ -539,8 +553,11 @@ mod tests {
         project.patched(&[patch], "top\na\nloop\nz\n");
         for command in [
             "rm -rf vendor && composer install && vendor/bin/pest",
+            "rm -rf vendor/* && composer install && vendor/bin/pest",
             "rm -rf vendor/acme/widgets && composer install && vendor/bin/pest",
+            "rm -rf vendor/composer && composer install && vendor/bin/pest",
             "composer reinstall acme/widgets && vendor/bin/pest",
+            "composer reinstall 'acme/*' && vendor/bin/pest",
         ] {
             assert!(bash_in(&project.app(), command).is_none(), "{command}");
         }
