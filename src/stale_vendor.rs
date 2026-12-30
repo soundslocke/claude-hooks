@@ -639,6 +639,10 @@ mod tests {
         let patch = "@@ -5,5 +5,2 @@\n a\n-x\n-y\n-loop\n z\n";
         project.patched(&[patch], "1\n2\na\nz\n3\na\nx\ny\nloop\nz\n");
         assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
+
+        // The same, with the twin block drawn right into its place.
+        project.patched(&[patch], "1\n2\na\nz\na\nx\ny\nloop\nz\n");
+        assert!(bash_in(&project.app(), "vendor/bin/pest").is_none());
     }
 
     #[test]

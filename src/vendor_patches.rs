@@ -132,13 +132,6 @@ impl Change {
                 return false;
             };
             open[at..at + hunk.after.len()].fill("\n".to_string());
-            // If the lines it replaces still stand in its place, a match
-            // elsewhere is only a copy. Lines that are taken do not count. An
-            // earlier hunk's were passed over by `git apply`, and its own may
-            // end like the lines above them, as one method does like the next.
-            if at != hunk.place && hunk.fits(&hunk.before, &open, hunk.place) {
-                return false;
-            }
             found.push((at, hunk));
         }
         found.sort_by_key(|&(at, _)| Reverse(at));
@@ -146,9 +139,9 @@ impl Change {
         for (at, hunk) in found {
             undone.splice(at..at + hunk.after.len(), hunk.before.iter().cloned());
         }
-        // So it is if `git apply` would have changed other lines than these. The
-        // hunks are judged together, since two that change twin blocks alike may
-        // have been undone in each other's.
+        // What was found is only a copy if `git apply` would have changed other
+        // lines than these. The hunks are judged together, since two that change
+        // twin blocks alike may have been undone in each other's.
         let applied = self.redo(undone.clone()).as_ref() == Some(&lines);
         if applied {
             let ended = text.is_empty() || text.ends_with('\n');
